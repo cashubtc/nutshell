@@ -2,6 +2,7 @@ import asyncio
 import datetime
 import os
 import time
+import weakref
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from itertools import groupby
@@ -10,6 +11,7 @@ from typing import Any, Mapping, Optional, Sequence, Union
 import anyio
 from loguru import logger
 from sqlalchemy import event, text
+from sqlalchemy.exc import DisconnectionError
 from sqlalchemy.ext.asyncio import AsyncSession, create_async_engine
 from sqlalchemy.orm import sessionmaker
 from sqlalchemy.pool import AsyncAdaptedQueuePool, NullPool
@@ -20,6 +22,12 @@ from cashu.core.settings import settings
 POSTGRES = "POSTGRES"
 COCKROACH = "COCKROACH"
 SQLITE = "SQLITE"
+
+SQLITE_POOL_SIZE = 5
+SQLITE_MAX_OVERFLOW = 5
+
+SqliteFileIdentity = tuple[int, int]
+EventLoopLocks = weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, asyncio.Lock]
 
 
 def mask_db_location(db_location: str) -> str:
@@ -119,6 +127,7 @@ class Connection(Compat):
         self.name = name
         self.schema = schema
         self._sqlite_exclusive_lock_acquired = False
+        self._sqlite_write_lock: Optional[asyncio.Lock] = None
         self._advisory_locks_acquired: set[int] = set()
 
     def rewrite_query(self, query) -> TextClause:
@@ -139,6 +148,8 @@ class Connection(Compat):
         return r._mapping if r is not None else None
 
     async def execute(self, query: str, values: dict = {}):
+        if self.type == SQLITE and "foreign_keys" in query.lower():
+            (await self.conn.connection()).info["reset_foreign_keys"] = True
         statement = self.conn.execute(self.rewrite_query(query), values)
         if self.type != SQLITE:
             return await statement
@@ -201,6 +212,9 @@ class Database(Compat):
         else:
             self.schema = None
 
+        self._sqlite_write_locks: EventLoopLocks = weakref.WeakKeyDictionary()
+        self._sqlite_wal_file_id: Optional[SqliteFileIdentity] = None
+
         kwargs: dict[str, Any] = {}
         if not settings.db_connection_pool:
             kwargs["poolclass"] = NullPool
@@ -213,27 +227,130 @@ class Database(Compat):
                     "lock_timeout": str(settings.mint_database_lock_timeout)
                 }
             }
+        elif self.type == SQLITE:
+            kwargs["poolclass"] = AsyncAdaptedQueuePool
+            kwargs["pool_size"] = SQLITE_POOL_SIZE
+            kwargs["max_overflow"] = SQLITE_MAX_OVERFLOW
 
         self.engine = create_async_engine(database_uri, **kwargs)
 
-        # Ensure SQLite enforces foreign keys on every connection
+        # Ensure SQLite enforces foreign keys on every connection, configures
+        # WAL once per database file, and drops stale connections if replaced.
         if self.type == SQLITE:
-
-            @event.listens_for(self.engine.sync_engine, "connect")
-            def _set_sqlite_pragma(dbapi_connection, connection_record):
-                try:
-                    cursor = dbapi_connection.cursor()
-                    cursor.execute("PRAGMA foreign_keys=ON;")
-                    cursor.execute("PRAGMA journal_mode=WAL;")
-                    cursor.close()
-                except Exception as e:
-                    logger.warning(f"Could not enable SQLite PRAGMAs: {e}")
+            self._configure_sqlite_engine()
 
         self.async_session = sessionmaker(
             self.engine,  # type: ignore
             expire_on_commit=False,
             class_=AsyncSession,  # type: ignore
         )
+
+    def _sqlite_file_identity(self) -> Optional[SqliteFileIdentity]:
+        try:
+            stat_result = os.stat(self.path)
+        except OSError:
+            return None
+        return (stat_result.st_dev, stat_result.st_ino)
+
+    def _configure_sqlite_engine(self) -> None:
+        @event.listens_for(self.engine.sync_engine, "connect")
+        def _set_sqlite_pragma(dbapi_connection, connection_record):
+            try:
+                cursor = dbapi_connection.cursor()
+                try:
+                    cursor.execute("PRAGMA foreign_keys=ON;")
+                    file_id = self._sqlite_file_identity()
+                    if file_id is None or self._sqlite_wal_file_id != file_id:
+                        cursor.execute("PRAGMA journal_mode=WAL;")
+                        file_id = self._sqlite_file_identity()
+                        self._sqlite_wal_file_id = file_id
+                    connection_record.info["sqlite_file_id"] = file_id
+                finally:
+                    cursor.close()
+            except Exception as e:
+                logger.warning(f"Could not enable SQLite PRAGMAs: {e}")
+
+        @event.listens_for(self.engine.sync_engine, "checkout")
+        def _verify_sqlite_file(dbapi_connection, connection_record, connection_proxy):
+            expected = connection_record.info.get("sqlite_file_id")
+            if expected is not None and self._sqlite_file_identity() != expected:
+                raise DisconnectionError("SQLite database file was replaced")
+
+        @event.listens_for(self.engine.sync_engine, "checkin")
+        def _restore_sqlite_foreign_keys(dbapi_connection, connection_record):
+            if (
+                connection_record.info.pop("reset_foreign_keys", False)
+                and dbapi_connection is not None
+            ):
+                try:
+                    cursor = dbapi_connection.cursor()
+                    try:
+                        cursor.execute("PRAGMA foreign_keys=ON;")
+                    finally:
+                        cursor.close()
+                except Exception as e:
+                    logger.warning(
+                        f"Could not restore SQLite foreign_keys PRAGMA: {e}"
+                    )
+
+    def _get_sqlite_write_lock(self) -> asyncio.Lock:
+        loop = asyncio.get_running_loop()
+        lock = self._sqlite_write_locks.get(loop)
+        if lock is None:
+            lock = asyncio.Lock()
+            self._sqlite_write_locks[loop] = lock
+        return lock
+
+    async def _acquire_sqlite_write_lock(
+        self, timeout: float
+    ) -> Optional[asyncio.Lock]:
+        lock = self._get_sqlite_write_lock()
+        if timeout <= 0 and lock.locked():
+            return None
+        acquired = False
+        try:
+            with anyio.move_on_after(max(timeout, 0.0)):
+                await lock.acquire()
+                acquired = True
+        except BaseException:
+            if acquired:
+                lock.release()
+            raise
+        return lock if acquired else None
+
+    @asynccontextmanager
+    async def _sqlite_write_lock_guard(
+        self,
+        locks: Sequence[LockOptions],
+        timeout: float,
+        random_int: int,
+    ):
+        if self.type != SQLITE or not locks:
+            yield None
+            return
+
+        write_lock = await self._acquire_sqlite_write_lock(timeout)
+        if write_lock is None:
+            raise Exception(
+                f"failed to acquire database locks {locks} after {timeout}s and 0 trials ({random_int})"
+            )
+        try:
+            yield write_lock
+        finally:
+            write_lock.release()
+
+    @staticmethod
+    def _release_upgraded_sqlite_write_lock(
+        wconn: Optional[Connection],
+        initial_lock: Optional[asyncio.Lock],
+    ) -> None:
+        if (
+            wconn is not None
+            and wconn._sqlite_write_lock is not None
+            and wconn._sqlite_write_lock is not initial_lock
+        ):
+            wconn._sqlite_write_lock.release()
+            wconn._sqlite_write_lock = None
 
     @asynccontextmanager
     async def get_connection(
@@ -294,48 +411,60 @@ class Database(Compat):
         random_int = int(time.time() * 1000)
         trial = 0
 
-        while time.time() - start_time < timeout:
-            trial += 1
-            session: AsyncSession = self.async_session()  # type: ignore
-            connection_ready = False
-            with anyio.CancelScope() as cleanup_scope:
-                try:
-                    logger.trace(
-                        f"Connecting to database trial: {trial} ({random_int})"
-                    )
-                    async with session.begin() as txn:  # type: ignore
-                        try:
-                            logger.trace("Connected to database. Starting transaction")
-                            wconn = Connection(
-                                session, txn, self.type, self.name, self.schema
+        async with self._sqlite_write_lock_guard(
+            locks, timeout, random_int
+        ) as sqlite_write_lock:
+            while time.time() - start_time < timeout or (
+                trial == 0 and sqlite_write_lock is not None
+            ):
+                trial += 1
+                session: AsyncSession = self.async_session()  # type: ignore
+                wconn: Optional[Connection] = None
+                connection_ready = False
+                with anyio.CancelScope() as cleanup_scope:
+                    try:
+                        logger.trace(
+                            f"Connecting to database trial: {trial} ({random_int})"
+                        )
+                        async with session.begin() as txn:  # type: ignore
+                            try:
+                                logger.trace(
+                                    "Connected to database. Starting transaction"
+                                )
+                                wconn = Connection(
+                                    session, txn, self.type, self.name, self.schema
+                                )
+                                wconn._sqlite_write_lock = sqlite_write_lock
+                                await self._acquire_locks(wconn, locks)
+                                connection_ready = True
+                                logger.trace(
+                                    f"> Yielding connection. Locks: {locks} - trial {trial} ({random_int})"
+                                )
+                                yield wconn
+                                logger.trace(
+                                    f"< Connection yielded. Unlock: {locks} - trial {trial} ({random_int})"
+                                )
+                                return
+                            except asyncio.CancelledError:
+                                cleanup_scope.shield = True
+                                raise
+                    except Exception as e:
+                        if not connection_ready and _is_lock_exception(e):
+                            retry_delay = await _handle_lock_retry(
+                                retry_delay, timeout, start_time
                             )
-                            await self._acquire_locks(wconn, locks)
-                            connection_ready = True
-                            logger.trace(
-                                f"> Yielding connection. Locks: {locks} - trial {trial} ({random_int})"
+                        else:
+                            logger.error(
+                                f"Error in session trial: {trial} ({random_int}): {e}"
                             )
-                            yield wconn
-                            logger.trace(
-                                f"< Connection yielded. Unlock: {locks} - trial {trial} ({random_int})"
-                            )
-                            return
-                        except asyncio.CancelledError:
-                            cleanup_scope.shield = True
                             raise
-                except Exception as e:
-                    if not connection_ready and _is_lock_exception(e):
-                        retry_delay = await _handle_lock_retry(
-                            retry_delay, timeout, start_time
+                    finally:
+                        cleanup_scope.shield = True
+                        logger.trace(f"Closing session trial: {trial} ({random_int})")
+                        await session.close()
+                        self._release_upgraded_sqlite_write_lock(
+                            wconn, sqlite_write_lock
                         )
-                    else:
-                        logger.error(
-                            f"Error in session trial: {trial} ({random_int}): {e}"
-                        )
-                        raise
-                finally:
-                    cleanup_scope.shield = True
-                    logger.trace(f"Closing session trial: {trial} ({random_int})")
-                    await session.close()
 
         raise Exception(
             f"failed to acquire database locks {locks} after {timeout}s and {trial} trials ({random_int})"
@@ -363,13 +492,11 @@ class Database(Compat):
 
         locks = self._order_locks(locks)
 
-        # SQLite locks the entire database for writes. One exclusive lock
+        # SQLite locks the entire database for writes. One write lock
         # covers every requested table and must not be started twice on the
         # same transaction.
         if self.type == SQLITE:
-            if not wconn._sqlite_exclusive_lock_acquired:
-                await self._acquire_lock(wconn, locks[0])
-                wconn._sqlite_exclusive_lock_acquired = True
+            await self._acquire_sqlite_locks(wconn, locks, retry_deadline)
             return
 
         for _, table_locks in groupby(locks, key=lambda lock: lock.table):
@@ -382,6 +509,39 @@ class Database(Compat):
             missing_keys = sorted(keys - wconn._advisory_locks_acquired)
             if missing_keys:
                 await self._acquire_advisory_locks(wconn, missing_keys, retry_deadline)
+
+    async def _acquire_sqlite_locks(
+        self,
+        wconn: Connection,
+        locks: Sequence[LockOptions],
+        retry_deadline: Optional[float],
+    ) -> None:
+        if wconn._sqlite_exclusive_lock_acquired:
+            return
+
+        acquired_here: Optional[asyncio.Lock] = None
+        if wconn._sqlite_write_lock is None:
+            remaining = (
+                retry_deadline - time.monotonic()
+                if retry_deadline is not None
+                else self._lock_timeout(locks)
+            )
+            acquired_here = await self._acquire_sqlite_write_lock(remaining)
+            if acquired_here is None:
+                raise Exception(
+                    f"failed to acquire database locks {locks} after timeout"
+                )
+
+        try:
+            await self._acquire_lock(wconn, locks[0])
+        except BaseException:
+            if acquired_here is not None:
+                acquired_here.release()
+            raise
+
+        if acquired_here is not None:
+            wconn._sqlite_write_lock = acquired_here
+        wconn._sqlite_exclusive_lock_acquired = True
 
     def _order_locks(self, locks: Sequence[LockOptions]) -> tuple[LockOptions, ...]:
         """Order tables before acquiring their row and advisory locks."""
@@ -480,7 +640,7 @@ class Database(Compat):
         elif self.type == COCKROACH:
             return f"LOCK TABLE {lock.table};"
         elif self.type == SQLITE:
-            return "BEGIN EXCLUSIVE TRANSACTION;"
+            return "BEGIN IMMEDIATE TRANSACTION;"
         return "<nothing>"
 
     def timestamp_from_seconds(

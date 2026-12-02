@@ -143,8 +143,10 @@ async def test_cancelled_sqlite_lock_wait_releases_lock(
     tmp_path, cancellation_mode, statement_outcome
 ):
     db = Database("mint", str(tmp_path))
+    blocker_db = Database("mint", str(tmp_path))
+    waiter_db = Database("mint", str(tmp_path))
     lock = LockOptions(table="cancellation_values")
-    lock_statement = db._lock_statement(lock)
+    lock_statement = waiter_db._lock_statement(lock)
     statement_started = asyncio.Event()
     transaction_entered = asyncio.Event()
     loop = asyncio.get_running_loop()
@@ -158,7 +160,7 @@ async def test_cancelled_sqlite_lock_wait_releases_lock(
 
     async def acquire_in_transaction():
         try:
-            async with db.connect(locks=[lock]) as conn:
+            async with waiter_db.connect(locks=[lock]) as conn:
                 transaction_entered.set()
                 await conn.execute("UPDATE cancellation_values SET value = 2 WHERE id = 1")
         except asyncio.CancelledError as exc:
@@ -178,10 +180,10 @@ async def test_cancelled_sqlite_lock_wait_releases_lock(
             "CREATE TABLE cancellation_values (id INTEGER PRIMARY KEY, value INTEGER)"
         )
         await db.execute("INSERT INTO cancellation_values VALUES (1, 0)")
-        async with db.connect(locks=[lock]) as blocker:
+        async with blocker_db.connect(locks=[lock]) as blocker:
             await blocker.execute("UPDATE cancellation_values SET value = 1 WHERE id = 1")
 
-            @event.listens_for(db.engine.sync_engine, "connect")
+            @event.listens_for(waiter_db.engine.sync_engine, "connect")
             def configure_waiter(connection, record):
                 cursor = connection.cursor()
                 try:
@@ -221,6 +223,69 @@ async def test_cancelled_sqlite_lock_wait_releases_lock(
         row = await db.fetchone("SELECT value FROM cancellation_values WHERE id = 1")
         assert row["value"] == (0 if statement_outcome == "acquired" else 1)
         await db.execute("UPDATE cancellation_values SET value = 3 WHERE id = 1")
+        row = await db.fetchone("SELECT value FROM cancellation_values WHERE id = 1")
+        assert row["value"] == 3
+    finally:
+        if waiter is not None:
+            if not waiter.done():
+                waiter.cancel()
+            await asyncio.gather(waiter, return_exceptions=True)
+        await waiter_db.engine.dispose()
+        await blocker_db.engine.dispose()
+        await db.engine.dispose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("cancellation_mode", ["asyncio", "anyio_scope"])
+async def test_cancelled_sqlite_in_process_write_lock_wait_does_not_leak(
+    tmp_path, cancellation_mode
+):
+    db = Database("mint", str(tmp_path))
+    lock = LockOptions(table="cancellation_values", timeout=5)
+    cancel_scope = None
+    waiter = None
+    entered = False
+
+    async def acquire_in_transaction():
+        nonlocal entered
+        async with db.connect(locks=[lock]) as conn:
+            entered = True
+            await conn.execute("UPDATE cancellation_values SET value = 2 WHERE id = 1")
+
+    async def run_waiter():
+        nonlocal cancel_scope
+        if cancellation_mode == "asyncio":
+            await acquire_in_transaction()
+        else:
+            with anyio.CancelScope() as cancel_scope:
+                await acquire_in_transaction()
+
+    try:
+        await db.execute(
+            "CREATE TABLE cancellation_values (id INTEGER PRIMARY KEY, value INTEGER)"
+        )
+        await db.execute("INSERT INTO cancellation_values VALUES (1, 0)")
+
+        async with db.connect(locks=[lock]) as blocker:
+            await blocker.execute("UPDATE cancellation_values SET value = 1 WHERE id = 1")
+            waiter = asyncio.create_task(run_waiter())
+            await asyncio.sleep(0.05)
+            assert not waiter.done()
+
+            if cancel_scope is not None:
+                cancel_scope.cancel()
+            else:
+                waiter.cancel()
+
+            if cancellation_mode == "anyio_scope":
+                await asyncio.wait_for(waiter, timeout=2)
+            else:
+                with pytest.raises(asyncio.CancelledError):
+                    await asyncio.wait_for(waiter, timeout=2)
+
+        assert not entered
+        async with db.connect(locks=[LockOptions(table="cancellation_values", timeout=1)]) as conn:
+            await conn.execute("UPDATE cancellation_values SET value = 3 WHERE id = 1")
         row = await db.fetchone("SELECT value FROM cancellation_values WHERE id = 1")
         assert row["value"] == 3
     finally:
