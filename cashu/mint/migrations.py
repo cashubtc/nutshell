@@ -1403,3 +1403,17 @@ async def m044_add_keyset_accounting_journal(db: Database):
     from .accounting import create_keyset_accounting
 
     await create_keyset_accounting(db)
+
+
+async def m045_index_proofs_pending_melt_quote(db: Database):
+    """Index pending proofs by melt_quote for melt lookup and recovery queries.
+
+    Rows without a melt_quote (swap reservations) are excluded from the partial
+    index so swap writes do not pay index maintenance overhead.
+    """
+    async with db.connect() as conn:
+        await conn.execute(
+            "CREATE INDEX IF NOT EXISTS proofs_pending_melt_quote_idx ON"
+            f" {db.table_with_schema('proofs_pending')} (melt_quote)"
+            " WHERE melt_quote IS NOT NULL"
+        )

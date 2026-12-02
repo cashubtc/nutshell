@@ -10,9 +10,10 @@ from cashu.core.base import (
     MeltQuoteState,
     MintQuote,
     MintQuoteState,
+    Proof,
 )
 from cashu.core.crypto.b_dhke import step1_alice
-from cashu.core.db import Database
+from cashu.core.db import POSTGRES, SQLITE, Database
 from cashu.core.migrations import migrate_databases
 from cashu.core.settings import settings
 from cashu.mint import migrations as mint_migrations
@@ -22,6 +23,7 @@ from cashu.mint.auth.crud import AuthLedgerCrudSqlite
 from cashu.mint.auth.server import AuthLedger
 from cashu.mint.crud import LedgerCrudSqlite
 from cashu.mint.db.write import DbWriteHelper
+from cashu.mint.ledger import Ledger
 
 
 @pytest.mark.asyncio
@@ -565,3 +567,135 @@ async def test_keyset_final_expiry_migration(tmp_path, migration):
         if db.type != "SQLITE":
             await db.execute("DROP SCHEMA final_expiry_test CASCADE")
         await db.engine.dispose()
+
+
+PROOFS_PENDING_MELT_QUOTE_INDEX = "proofs_pending_melt_quote_idx"
+
+
+@pytest.mark.asyncio
+async def test_proofs_pending_melt_quote_index_exists(ledger: Ledger):
+    db = ledger.db
+    async with db.connect() as conn:
+        if db.type == SQLITE:
+            rows = await conn.fetchall(
+                "SELECT name FROM sqlite_master"
+                " WHERE type = 'index' AND tbl_name = 'proofs_pending'"
+            )
+            names = {row["name"] for row in rows}
+        elif db.type == POSTGRES:
+            rows = await conn.fetchall(
+                "SELECT indexname AS name FROM pg_indexes"
+                " WHERE tablename = 'proofs_pending'"
+                " AND schemaname = COALESCE(:schema, current_schema())",
+                {"schema": db.schema},
+            )
+            names = {row["name"] for row in rows}
+        else:
+            pytest.skip(f"no index check for {db.type}")
+    assert PROOFS_PENDING_MELT_QUOTE_INDEX in names
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "query, values",
+    [
+        (
+            "SELECT * FROM proofs_pending WHERE melt_quote = :quote_id",
+            {"quote_id": "melt-quote-1"},
+        ),
+        (
+            "SELECT DISTINCT melt_quote FROM proofs_pending"
+            " WHERE melt_quote IS NOT NULL",
+            {},
+        ),
+    ],
+    ids=["get_pending_proofs_for_quote", "get_all_melt_quotes_subquery"],
+)
+async def test_proofs_pending_melt_quote_lookups_use_index(
+    ledger: Ledger, query: str, values: dict
+):
+    db = ledger.db
+    async with db.connect() as conn:
+        if db.type == POSTGRES:
+            await conn.execute("SET LOCAL enable_seqscan = off")
+            rows = await conn.fetchall(f"EXPLAIN {query}", values)
+            plan = "\n".join(str(next(iter(row.values()))) for row in rows)
+            assert PROOFS_PENDING_MELT_QUOTE_INDEX in plan, plan
+            assert "Seq Scan on proofs_pending" not in plan, plan
+        elif db.type == SQLITE:
+            rows = await conn.fetchall(f"EXPLAIN QUERY PLAN {query}", values)
+            plan = "\n".join(str(row["detail"]) for row in rows)
+            assert PROOFS_PENDING_MELT_QUOTE_INDEX in plan, plan
+            assert "SCAN proofs_pending" not in plan, plan
+        else:
+            pytest.skip(f"no plan check for {db.type}")
+
+
+@pytest.mark.asyncio
+async def test_pending_proofs_melt_quote_lookup_and_idempotent_migration(
+    ledger: Ledger,
+):
+    quote_a = MeltQuote(
+        quote="quote-a",
+        method="bolt11",
+        request="lnbc10n1quotea",
+        checking_id="checking-a",
+        unit="sat",
+        amount=10,
+        fee_reserve=1,
+        state=MeltQuoteState.pending,
+    )
+    quote_b = MeltQuote(
+        quote="quote-b",
+        method="bolt11",
+        request="lnbc20n1quoteb",
+        checking_id="checking-b",
+        unit="sat",
+        amount=20,
+        fee_reserve=1,
+        state=MeltQuoteState.pending,
+    )
+    await ledger.crud.store_melt_quote(quote=quote_a, db=ledger.db)
+    await ledger.crud.store_melt_quote(quote=quote_b, db=ledger.db)
+
+    swap_proof = Proof(
+        id=ledger.keyset.id,
+        amount=1,
+        secret="swap-secret",
+        C="02" + "11" * 32,
+    )
+    melt_proof_a = Proof(
+        id=ledger.keyset.id,
+        amount=2,
+        secret="melt-secret-a",
+        C="02" + "22" * 32,
+    )
+    melt_proof_b = Proof(
+        id=ledger.keyset.id,
+        amount=4,
+        secret="melt-secret-b",
+        C="02" + "33" * 32,
+    )
+
+    await ledger.crud.set_proof_pending(
+        db=ledger.db, proof=swap_proof, quote_id=None
+    )
+    await ledger.crud.set_proof_pending(
+        db=ledger.db, proof=melt_proof_a, quote_id=quote_a.quote
+    )
+    await ledger.crud.set_proof_pending(
+        db=ledger.db, proof=melt_proof_b, quote_id=quote_b.quote
+    )
+
+    # Re-running the migration on populated rows is idempotent.
+    await mint_migrations.m045_index_proofs_pending_melt_quote(ledger.db)
+
+    found_a = await ledger.crud.get_pending_proofs_for_quote(
+        quote_id=quote_a.quote, db=ledger.db
+    )
+    assert [p.secret for p in found_a] == [melt_proof_a.secret]
+
+    quotes = await ledger.crud.get_all_melt_quotes_from_pending_proofs(
+        db=ledger.db
+    )
+    assert {q.quote for q in quotes} == {quote_a.quote, quote_b.quote}
