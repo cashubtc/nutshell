@@ -167,10 +167,12 @@ async def ledger():
         return ledger
 
     if not settings.mint_database.startswith("postgres"):
-        # clear sqlite database
+        # clear sqlite database and WAL sidecar files
         db_file = os.path.join(settings.mint_database, "mint.sqlite3")
-        if os.path.exists(db_file):
-            os.remove(db_file)
+        for suffix in ("", "-wal", "-shm"):
+            path = db_file + suffix
+            if os.path.exists(path):
+                os.remove(path)
     else:
         # clear postgres database
         db = Database("mint", settings.mint_database)

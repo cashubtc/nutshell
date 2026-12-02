@@ -1,6 +1,7 @@
 import asyncio
 import datetime
 import os
+import threading
 import time
 from typing import List, Optional, Tuple
 
@@ -10,7 +11,13 @@ from pydantic import ValidationError
 from sqlalchemy.pool import AsyncAdaptedQueuePool, NullPool
 
 from cashu.core import db
-from cashu.core.db import Connection, LockOptions
+from cashu.core.db import (
+    SQLITE_MAX_OVERFLOW,
+    SQLITE_POOL_SIZE,
+    Connection,
+    Database,
+    LockOptions,
+)
 from cashu.core.migrations import backup_database
 from cashu.core.models import PostMeltQuoteRequest
 from cashu.core.settings import EnvSettings, settings
@@ -1247,3 +1254,191 @@ async def test_postgres_database_applies_pool_settings(monkeypatch, cashu_dir):
         assert isinstance(unpooled.engine.pool, NullPool)
     finally:
         await unpooled.engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_sqlite_pool_respects_db_connection_pool_setting(tmp_path, monkeypatch):
+    monkeypatch.setattr(settings, "db_connection_pool", True)
+    pooled_db = Database("pooled", str(tmp_path))
+    try:
+        assert isinstance(pooled_db.engine.pool, AsyncAdaptedQueuePool)
+        assert pooled_db.engine.pool.size() == SQLITE_POOL_SIZE
+        assert pooled_db.engine.pool._max_overflow == SQLITE_MAX_OVERFLOW
+    finally:
+        await pooled_db.engine.dispose()
+
+    monkeypatch.setattr(settings, "db_connection_pool", False)
+    unpooled_db = Database("unpooled", str(tmp_path))
+    try:
+        assert isinstance(unpooled_db.engine.pool, NullPool)
+    finally:
+        await unpooled_db.engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_sqlite_lock_timeout_is_honored_promptly(tmp_path):
+    database = Database("mint", str(tmp_path))
+    try:
+        await database.execute("CREATE TABLE items (id INTEGER PRIMARY KEY)")
+        async with database.connect(locks=[LockOptions(table="items", timeout=2)]):
+            t0 = time.monotonic()
+            with pytest.raises(Exception, match="failed to acquire database locks"):
+                async with database.connect(
+                    locks=[LockOptions(table="items", timeout=0.1)]
+                ):
+                    pass
+            elapsed = time.monotonic() - t0
+            assert elapsed < 1.0, f"expected ~0.1s timeout, waited {elapsed:.2f}s"
+    finally:
+        await database.engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_sqlite_wal_readers_do_not_block_on_writer_lock(tmp_path):
+    database = Database("mint", str(tmp_path))
+    try:
+        await database.execute("CREATE TABLE items (id INTEGER PRIMARY KEY, val INT)")
+        await database.execute("INSERT INTO items VALUES (1, 42)")
+
+        async with database.connect(
+            locks=[LockOptions(table="items", timeout=2)]
+        ) as writer:
+            await writer.execute("UPDATE items SET val = 99 WHERE id = 1")
+            row = await asyncio.wait_for(
+                database.fetchone("SELECT val FROM items WHERE id = 1"),
+                timeout=1.0,
+            )
+            assert row is not None
+            assert row["val"] == 42
+
+        row = await database.fetchone("SELECT val FROM items WHERE id = 1")
+        assert row is not None
+        assert row["val"] == 99
+    finally:
+        await database.engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_sqlite_reused_connection_lock_upgrade_releases_write_lock(tmp_path):
+    database = Database("mint", str(tmp_path))
+    try:
+        await database.execute("CREATE TABLE items (id INTEGER PRIMARY KEY, val INT)")
+        await database.execute("INSERT INTO items VALUES (1, 0)")
+
+        async with database.get_connection() as conn:
+            async with database.get_connection(
+                conn, locks=[LockOptions(table="items", timeout=1)]
+            ) as locked_conn:
+                assert locked_conn is conn
+                await locked_conn.execute("UPDATE items SET val = 1 WHERE id = 1")
+                with pytest.raises(Exception, match="failed to acquire database locks"):
+                    async with database.connect(
+                        locks=[LockOptions(table="items", timeout=0.05)]
+                    ):
+                        pass
+
+        # Outer connection exited; write lock must now be free.
+        async with database.connect(
+            locks=[LockOptions(table="items", timeout=1)]
+        ) as conn:
+            await conn.execute("UPDATE items SET val = 2 WHERE id = 1")
+
+        # Also verify lock is released if the upgraded transaction raises.
+        with pytest.raises(RuntimeError, match="boom"):
+            async with database.get_connection() as conn:
+                async with database.get_connection(
+                    conn, locks=[LockOptions(table="items", timeout=1)]
+                ):
+                    raise RuntimeError("boom")
+
+        async with database.connect(
+            locks=[LockOptions(table="items", timeout=1)]
+        ) as conn:
+            row = await conn.fetchone("SELECT val FROM items WHERE id = 1")
+            assert row is not None
+            assert row["val"] == 2
+    finally:
+        await database.engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_sqlite_pool_reopens_after_file_replacement(tmp_path):
+    database = Database("mint", str(tmp_path))
+    try:
+        await database.execute("CREATE TABLE old_table (id INTEGER PRIMARY KEY)")
+        await database.execute("INSERT INTO old_table VALUES (1)")
+
+        # Replace the SQLite file on disk without disposing the engine.
+        os.remove(database.path)
+        for suffix in ("-wal", "-shm"):
+            sidecar = database.path + suffix
+            if os.path.exists(sidecar):
+                os.remove(sidecar)
+
+        fresh = Database("mint", str(tmp_path))
+        try:
+            await fresh.execute("CREATE TABLE new_table (id INTEGER PRIMARY KEY)")
+            await fresh.execute("INSERT INTO new_table VALUES (7)")
+        finally:
+            await fresh.engine.dispose()
+
+        row = await database.fetchone("SELECT id FROM new_table")
+        assert row is not None
+        assert row["id"] == 7
+    finally:
+        await database.engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_sqlite_concurrent_writers_stay_fifo_and_bound_threads(tmp_path):
+    database = Database("mint", str(tmp_path))
+    try:
+        await database.execute("CREATE TABLE counter (id INTEGER PRIMARY KEY, val INT)")
+        await database.execute("INSERT INTO counter VALUES (1, 0)")
+
+        baseline_threads = threading.active_count()
+        max_threads = baseline_threads
+        order: list[int] = []
+
+        async def increment(idx: int):
+            nonlocal max_threads
+            async with database.connect(
+                locks=[LockOptions(table="counter", timeout=5)]
+            ) as conn:
+                max_threads = max(max_threads, threading.active_count())
+                order.append(idx)
+                row = await conn.fetchone("SELECT val FROM counter WHERE id = 1")
+                assert row is not None
+                await conn.execute(
+                    "UPDATE counter SET val = :val WHERE id = 1",
+                    {"val": row["val"] + 1},
+                )
+
+        tasks = [asyncio.create_task(increment(i)) for i in range(60)]
+        await asyncio.gather(*tasks)
+
+        row = await database.fetchone("SELECT val FROM counter WHERE id = 1")
+        assert row is not None
+        assert row["val"] == 60
+        assert order == list(range(60))
+        assert max_threads - baseline_threads <= SQLITE_POOL_SIZE + SQLITE_MAX_OVERFLOW
+    finally:
+        await database.engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_sqlite_pool_restores_foreign_keys_after_pragma_toggle(tmp_path):
+    database = Database("mint", str(tmp_path))
+    try:
+        async with database.connect() as conn:
+            await conn.execute("PRAGMA foreign_keys=OFF;")
+            await conn.execute("CREATE TABLE parent (id INTEGER PRIMARY KEY)")
+            await conn.execute("INSERT INTO parent VALUES (1)")
+            # SQLite ignores PRAGMA foreign_keys=ON while a transaction is active.
+            await conn.execute("PRAGMA foreign_keys=ON;")
+
+        row = await database.fetchone("PRAGMA foreign_keys;")
+        assert row is not None
+        assert next(iter(row.values())) == 1
+    finally:
+        await database.engine.dispose()
