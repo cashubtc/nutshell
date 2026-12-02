@@ -10,8 +10,11 @@ from typing import Any, Mapping, Optional, Sequence, Union
 import anyio
 from loguru import logger
 from sqlalchemy import event, text
-from sqlalchemy.ext.asyncio import AsyncSession, create_async_engine
-from sqlalchemy.orm import sessionmaker
+from sqlalchemy.ext.asyncio import (
+    AsyncConnection,
+    AsyncTransaction,
+    create_async_engine,
+)
 from sqlalchemy.pool import AsyncAdaptedQueuePool, NullPool
 from sqlalchemy.sql.expression import TextClause
 
@@ -110,9 +113,16 @@ class Compat:
         return f"{self.references_schema if self.schema else ''}{table}"
 
 
-# https://docs.sqlalchemy.org/en/14/core/connections.html#sqlalchemy.engine.CursorResult
+# https://docs.sqlalchemy.org/en/20/core/connections.html#sqlalchemy.engine.CursorResult
 class Connection(Compat):
-    def __init__(self, conn: AsyncSession, txn, typ, name, schema):
+    def __init__(
+        self,
+        conn: AsyncConnection,
+        txn: AsyncTransaction,
+        typ,
+        name,
+        schema,
+    ):
         self.conn = conn
         self.txn = txn
         self.type = typ
@@ -165,8 +175,6 @@ class Connection(Compat):
 
 
 class Database(Compat):
-    _connection: Optional[AsyncSession] = None
-
     def __init__(self, db_name: str, db_location: str):
         self.name = db_name
         self.db_location = db_location
@@ -229,12 +237,6 @@ class Database(Compat):
                 except Exception as e:
                     logger.warning(f"Could not enable SQLite PRAGMAs: {e}")
 
-        self.async_session = sessionmaker(
-            self.engine,  # type: ignore
-            expire_on_commit=False,
-            class_=AsyncSession,  # type: ignore
-        )
-
     @asynccontextmanager
     async def get_connection(
         self,
@@ -296,18 +298,19 @@ class Database(Compat):
 
         while time.time() - start_time < timeout:
             trial += 1
-            session: AsyncSession = self.async_session()  # type: ignore
+            conn: Optional[AsyncConnection] = None
             connection_ready = False
             with anyio.CancelScope() as cleanup_scope:
                 try:
                     logger.trace(
                         f"Connecting to database trial: {trial} ({random_int})"
                     )
-                    async with session.begin() as txn:  # type: ignore
+                    conn = await self.engine.connect()
+                    async with conn.begin() as txn:
                         try:
                             logger.trace("Connected to database. Starting transaction")
                             wconn = Connection(
-                                session, txn, self.type, self.name, self.schema
+                                conn, txn, self.type, self.name, self.schema
                             )
                             await self._acquire_locks(wconn, locks)
                             connection_ready = True
@@ -329,13 +332,16 @@ class Database(Compat):
                         )
                     else:
                         logger.error(
-                            f"Error in session trial: {trial} ({random_int}): {e}"
+                            f"Error in connection trial: {trial} ({random_int}): {e}"
                         )
                         raise
                 finally:
                     cleanup_scope.shield = True
-                    logger.trace(f"Closing session trial: {trial} ({random_int})")
-                    await session.close()
+                    if conn is not None:
+                        logger.trace(
+                            f"Closing connection trial: {trial} ({random_int})"
+                        )
+                        await conn.close()
 
         raise Exception(
             f"failed to acquire database locks {locks} after {timeout}s and {trial} trials ({random_int})"
