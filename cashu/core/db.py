@@ -201,14 +201,14 @@ class Database(Compat):
         else:
             self.schema = None
 
-        kwargs = {}
+        kwargs: dict[str, Any] = {}
         if not settings.db_connection_pool:
             kwargs["poolclass"] = NullPool
         elif self.type == POSTGRES:
-            kwargs["poolclass"] = AsyncAdaptedQueuePool  # type: ignore[assignment]
-            kwargs["pool_size"] = 5 if "test" in settings.cashu_dir else 50  # type: ignore[assignment]
-            kwargs["max_overflow"] = 10 if "test" in settings.cashu_dir else 100  # type: ignore[assignment]
-            kwargs["connect_args"] = {  # type: ignore[assignment]
+            kwargs["poolclass"] = AsyncAdaptedQueuePool
+            kwargs["pool_size"] = settings.db_pool_size
+            kwargs["max_overflow"] = settings.db_max_overflow
+            kwargs["connect_args"] = {
                 "server_settings": {
                     "lock_timeout": str(settings.mint_database_lock_timeout)
                 }
