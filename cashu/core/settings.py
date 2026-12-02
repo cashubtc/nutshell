@@ -43,6 +43,8 @@ class EnvSettings(CashuSettings):
     debug_profiling: bool = Field(default=False)
     db_backup_path: Optional[str] = Field(default=None)
     db_connection_pool: bool = Field(default=True)
+    db_pool_size: int = Field(default=50, ge=1)
+    db_max_overflow: int = Field(default=100, ge=0)
 
 
 class MintSettings(CashuSettings):

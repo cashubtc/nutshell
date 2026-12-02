@@ -71,6 +71,8 @@ settings.mint_lnd_enable_mpp = True
 settings.mint_clnrest_enable_mpp = True
 settings.mint_input_fee_ppk = 0
 settings.db_connection_pool = True
+settings.db_pool_size = 5
+settings.db_max_overflow = 10
 # Preserve mint_require_auth from the environment for the Keycloak integration job.
 settings.mint_watchdog_enabled = False
 # Fixtures replace the mint database between tests while the HTTP server lives

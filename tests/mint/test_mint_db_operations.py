@@ -6,12 +6,14 @@ from typing import List, Optional, Tuple
 
 import pytest
 import pytest_asyncio
+from pydantic import ValidationError
+from sqlalchemy.pool import AsyncAdaptedQueuePool, NullPool
 
 from cashu.core import db
 from cashu.core.db import Connection, LockOptions
 from cashu.core.migrations import backup_database
 from cashu.core.models import PostMeltQuoteRequest
-from cashu.core.settings import settings
+from cashu.core.settings import EnvSettings, settings
 from cashu.mint.ledger import Ledger
 from cashu.wallet.wallet import Wallet
 from tests.conftest import SERVER_ENDPOINT
@@ -1188,3 +1190,60 @@ async def test_concurrent_swap_different_proofs(wallet: Wallet, ledger: Ledger):
     )
     errors = [r for r in results if isinstance(r, Exception)]
     assert len(errors) == 0, f"Expected 0 errors, got: {errors}"
+
+
+def test_db_pool_settings_defaults_and_env(monkeypatch):
+    monkeypatch.delenv("DB_POOL_SIZE", raising=False)
+    monkeypatch.delenv("DB_MAX_OVERFLOW", raising=False)
+    default_env = EnvSettings(_env_file=None)
+    assert default_env.db_pool_size == 50
+    assert default_env.db_max_overflow == 100
+
+    monkeypatch.setenv("DB_POOL_SIZE", "8")
+    monkeypatch.setenv("DB_MAX_OVERFLOW", "0")
+    override_env = EnvSettings(_env_file=None)
+    assert override_env.db_pool_size == 8
+    assert override_env.db_max_overflow == 0
+
+    assert settings.db_pool_size == 5
+    assert settings.db_max_overflow == 10
+
+
+@pytest.mark.parametrize(
+    "field, invalid_value",
+    [
+        ("db_pool_size", 0),
+        ("db_pool_size", -5),
+        ("db_max_overflow", -1),
+    ],
+)
+def test_db_pool_settings_validation(monkeypatch, field, invalid_value):
+    monkeypatch.delenv("DB_POOL_SIZE", raising=False)
+    monkeypatch.delenv("DB_MAX_OVERFLOW", raising=False)
+    with pytest.raises(ValidationError):
+        EnvSettings(_env_file=None, **{field: invalid_value})
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("cashu_dir", ["./test_data/", "/var/lib/cashu"])
+async def test_postgres_database_applies_pool_settings(monkeypatch, cashu_dir):
+    pg_url = "postgres://cashu:cashu@localhost:5432/cashu"
+    monkeypatch.setattr(settings, "cashu_dir", cashu_dir)
+    monkeypatch.setattr(settings, "db_connection_pool", True)
+    monkeypatch.setattr(settings, "db_pool_size", 7)
+    monkeypatch.setattr(settings, "db_max_overflow", 0)
+
+    database = db.Database("mint", pg_url)
+    try:
+        assert isinstance(database.engine.pool, AsyncAdaptedQueuePool)
+        assert database.engine.pool.size() == 7
+        assert database.engine.pool._max_overflow == 0
+    finally:
+        await database.engine.dispose()
+
+    monkeypatch.setattr(settings, "db_connection_pool", False)
+    unpooled = db.Database("mint", pg_url)
+    try:
+        assert isinstance(unpooled.engine.pool, NullPool)
+    finally:
+        await unpooled.engine.dispose()
