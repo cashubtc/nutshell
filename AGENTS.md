@@ -63,6 +63,7 @@ Optional scope: `feat(wallet):`, `fix(mint):`, `docs(core):`, etc.
 - Most tests use the `FakeWallet` backend (no real Lightning node required).
 - Set `MINT_BACKEND_BOLT11_SAT=FakeWallet` and `TOR=FALSE` in your `.env`.
 - Regtest (simulated Lightning network) tests exist for deeper integration testing -- see [CONTRIBUTING.md](CONTRIBUTING.md#lightning-regtest) for setup.
+- Prefer adding new tests to an existing test file covering the same area rather than creating a new test file. Only create a new test file when introducing a new feature or a distinct subsystem with no fitting existing test module.
 
 ## Autonomous vs. Human-Required Changes
 
