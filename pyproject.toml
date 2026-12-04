@@ -30,6 +30,7 @@ setuptools = "^75.9.1"
 wheel = "^0.41.1"
 importlib-metadata = "^6.11.0"
 httpx = {extras = ["socks"], version = "^0.25.2"}
+certifi = ">=2026.10.19"
 bip32 = "^4.0"
 coincurve = ">=20,<21"
 mnemonic = "^0.20"
