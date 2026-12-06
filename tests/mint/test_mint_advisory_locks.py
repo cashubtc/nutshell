@@ -58,7 +58,7 @@ def lock_statements(ledger):
 
     def record(conn, cursor, sql, parameters, context, executemany):
         if "advisory_xact_lock" in sql or sql.startswith(
-            ("LOCK TABLE", "BEGIN EXCLUSIVE")
+            ("LOCK TABLE", "BEGIN EXCLUSIVE", "BEGIN IMMEDIATE")
         ):
             statements.append((sql, parameters))
 
