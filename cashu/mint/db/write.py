@@ -1,7 +1,7 @@
 import secrets
 import time
 import uuid
-from typing import Callable, Dict, List, Optional, Union
+from typing import Callable, Dict, List, Optional, Sequence, Union
 
 from loguru import logger
 
@@ -295,24 +295,49 @@ class DbWriteHelper:
                 quotes.append(quote)
         return quotes
 
+    async def _verify_mint_quotes_for_issuance(
+        self, quote_ids: Sequence[str], conn: Connection
+    ) -> List[MintQuote]:
+        """Load and validate locked mint quotes before issuing outputs."""
+        quotes: List[MintQuote] = []
+        for quote_id in quote_ids:
+            quote = await self.crud.get_mint_quote(
+                quote_id=quote_id, db=self.db, conn=conn
+            )
+            if not quote:
+                raise TransactionError(f"Mint quote {quote_id} not found.")
+            if quote.pending:
+                raise QuotePendingError("Mint quote already pending.")
+            if quote.issued:
+                raise QuoteAlreadyIssuedError()
+            if not quote.paid:
+                raise QuoteNotPaidError()
+            quotes.append(quote)
+        return quotes
+
+    async def _mark_mint_quotes_issued(
+        self, quotes: Sequence[MintQuote], conn: Connection
+    ) -> List[MintQuote]:
+        """Persist the ISSUED state on locked and validated mint quotes."""
+        issued_quotes: List[MintQuote] = []
+        for quote in quotes:
+            self._set_mint_quote_state(quote, MintQuoteState.issued)
+            logger.trace(f"crud: setting quote {quote.quote} as ISSUED")
+            await self.crud.update_mint_quote(quote=quote, db=self.db, conn=conn)
+            issued_quotes.append(quote)
+        return issued_quotes
+
     async def _unset_mint_quote_pending(
-        self,
-        quote_id: str,
-        state: MintQuoteState,
-        conn: Optional[Connection] = None,
-        emit_events: bool = True,
+        self, quote_id: str, state: MintQuoteState
     ) -> MintQuote:
         """Unsets the mint quote as pending.
 
         Args:
             quote (MintQuote): Mint quote to unset as pending.
             state (MintQuoteState): New state of the mint quote.
-            conn (Optional[Connection]): Connection to use. If not set, a new connection will be created.
-            emit_events (bool): Whether to submit a quote update event before returning.
         """
         quote: Union[MintQuote, None] = None
         async with self.db.get_connection(
-            conn,
             locks=[mint_quotes_lock([quote_id])],
         ) as conn:
             # get mint quote from db and check if it is pending
@@ -332,31 +357,23 @@ class DbWriteHelper:
         if quote is None:
             raise TransactionError("Mint quote not found.")
 
-        if emit_events:
-            await self.events.submit(quote)
+        await self.events.submit(quote)
         return quote
 
     async def _unset_mint_quotes_pending(
-        self,
-        quote_ids: List[str],
-        state: MintQuoteState,
-        conn: Optional[Connection] = None,
-        emit_events: bool = True,
+        self, quote_ids: List[str], state: MintQuoteState
     ) -> List[MintQuote]:
         """Unsets multiple mint quotes as pending.
 
         Args:
             quote_ids (List[str]): List of mint quote IDs to unset as pending.
             state (MintQuoteState): New state of the mint quotes.
-            conn (Optional[Connection]): Connection to use. If not set, a new connection will be created.
-            emit_events (bool): Whether to submit quote update events before returning.
         """
         if not quote_ids:
             return []
 
         quotes: List[MintQuote] = []
         async with self.db.get_connection(
-            conn,
             locks=[mint_quotes_lock(quote_ids)],
         ) as conn:
             for quote_id in quote_ids:
@@ -375,9 +392,8 @@ class DbWriteHelper:
                 await self.crud.update_mint_quote(quote=quote, db=self.db, conn=conn)
                 quotes.append(quote)
 
-        if emit_events:
-            for quote in quotes:
-                await self.events.submit(quote)
+        for quote in quotes:
+            await self.events.submit(quote)
         return quotes
 
     async def _set_melt_quote_pending(

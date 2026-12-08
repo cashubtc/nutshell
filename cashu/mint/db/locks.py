@@ -49,6 +49,6 @@ def mint_quotes_lock(quote_ids: Sequence[str]) -> LockOptions:
     placeholders = ", ".join(f":{key}" for key in parameters)
     return LockOptions(
         table="mint_quotes",
-        select_statement=f"quote IN ({placeholders})",
+        select_statement=f"quote IN ({placeholders}) ORDER BY quote",
         parameters=parameters,
     )

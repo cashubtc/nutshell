@@ -1,11 +1,12 @@
 import asyncio
 import time
 import traceback
-from typing import Dict, List, Mapping, Optional, Tuple
+from typing import Dict, List, Mapping, Optional, Sequence, Tuple
 
 import bolt11
 from loguru import logger
 from mnemonic import Mnemonic
+from sqlalchemy.exc import IntegrityError
 
 from ..core.base import (
     DLEQ,
@@ -893,35 +894,79 @@ class Ledger(
         self._verify_mint_quote_invoice_amount(
             bolt11.decode(quote.request), Amount(Unit[quote.unit], quote.amount)
         )
+        if not quote.unit == output_unit.name:
+            raise TransactionError("quote unit does not match output unit")
+        if not quote.amount == sum_amount_outputs:
+            raise TransactionError("amount to mint does not match quote amount")
+        if not self._verify_mint_quote_witness(quote, outputs, signature):
+            raise QuoteSignatureInvalidError()
 
-        previous_state = quote.state
-        await self.db_write._set_mint_quote_pending(quote_id=quote_id)
+        return await self._issue_mint_quotes([quote_id], outputs)
+
+    async def _issue_mint_quotes(
+        self,
+        quote_ids: Sequence[str],
+        outputs: List[BlindedMessage],
+    ) -> List[BlindedSignature]:
+        """Atomically store outputs, sign them, and finalize the mint quote state."""
+        issued_quotes: List[MintQuote] = []
+        promises: List[BlindedSignature] = []
+        commit_attempted = False
         try:
-            if not quote.unit == output_unit.name:
-                raise TransactionError("quote unit does not match output unit")
-            if not quote.amount == sum_amount_outputs:
-                raise TransactionError("amount to mint does not match quote amount")
-            if not self._verify_mint_quote_witness(quote, outputs, signature):
-                raise QuoteSignatureInvalidError()
             async with self.db.get_connection(
-                locks=[mint_quotes_lock([quote_id])]
+                locks=[mint_quotes_lock(quote_ids)]
             ) as conn:
-                await self._store_blinded_messages(outputs, mint_id=quote_id, conn=conn)
-                promises = await self._sign_blinded_messages(outputs, conn)
-                issued_quote = await self.db_write._unset_mint_quote_pending(
-                    quote_id=quote_id,
-                    state=MintQuoteState.issued,
-                    conn=conn,
-                    emit_events=False,
+                locked_quotes = await self.db_write._verify_mint_quotes_for_issuance(
+                    quote_ids, conn=conn
                 )
-        except Exception as e:
-            await self.db_write._unset_mint_quote_pending(
-                quote_id=quote_id, state=previous_state
-            )
-            raise e
+                await self._verify_outputs_not_stored(outputs, conn=conn)
+                await self._store_blinded_messages(
+                    outputs, mint_id=quote_ids[0], conn=conn
+                )
+                promises = await self._sign_blinded_messages(outputs, conn)
+                issued_quotes = await self.db_write._mark_mint_quotes_issued(
+                    locked_quotes, conn=conn
+                )
+                commit_attempted = True
+        except IntegrityError:
+            await self._verify_outputs_not_stored(outputs)
+            raise
+        except Exception:
+            if not (
+                commit_attempted
+                and await self._mint_commit_succeeded(quote_ids, outputs, promises)
+            ):
+                raise
 
-        await self.events.submit(issued_quote)
+        for issued_quote in issued_quotes:
+            await self.events.submit(issued_quote)
         return promises
+
+    async def _mint_commit_succeeded(
+        self,
+        quote_ids: Sequence[str],
+        outputs: List[BlindedMessage],
+        promises: List[BlindedSignature],
+    ) -> bool:
+        """Check whether an issuance transaction committed before a lost commit response."""
+        if not outputs or len(promises) != len(outputs):
+            return False
+        try:
+            async with self.db.get_connection() as conn:
+                for quote_id in quote_ids:
+                    quote = await self.crud.get_mint_quote(
+                        quote_id=quote_id, db=self.db, conn=conn
+                    )
+                    if not quote or not quote.issued:
+                        return False
+                stored = await self.crud.get_outputs(
+                    b_s=[output.B_ for output in outputs], db=self.db, conn=conn
+                )
+                return {row.B_: row.C_ for row in stored} == {
+                    output.B_: promise.C_ for output, promise in zip(outputs, promises)
+                }
+        except Exception:
+            return False
 
     async def mint_batch(
         self,
@@ -1026,34 +1071,7 @@ class Ledger(
             if not self._verify_mint_quote_witness(quote, payload.outputs, sig):
                 raise QuoteSignatureInvalidError()
 
-        # Set all quotes to pending
-        quotes = await self.db_write._set_mint_quotes_pending(quote_ids=payload.quotes)
-
-        try:
-            async with self.db.get_connection(
-                locks=[mint_quotes_lock(payload.quotes)]
-            ) as conn:
-                await self._store_blinded_messages(
-                    payload.outputs, mint_id=payload.quotes[0], conn=conn
-                )
-                promises = await self._sign_blinded_messages(payload.outputs, conn)
-                issued_quotes = await self.db_write._unset_mint_quotes_pending(
-                    quote_ids=payload.quotes,
-                    state=MintQuoteState.issued,
-                    conn=conn,
-                    emit_events=False,
-                )
-        except Exception as e:
-            # Revert pending status
-            await self.db_write._unset_mint_quotes_pending(
-                quote_ids=payload.quotes, state=MintQuoteState.paid
-            )
-            raise e
-
-        for issued_quote in issued_quotes:
-            await self.events.submit(issued_quote)
-
-        return promises
+        return await self._issue_mint_quotes(payload.quotes, payload.outputs)
 
     def create_internal_melt_quote(
         self, mint_quote: MintQuote, melt_quote: PostMeltQuoteRequest

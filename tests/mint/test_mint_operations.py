@@ -750,10 +750,15 @@ async def test_mint_pending_quote_raises_quote_pending(wallet1: Wallet, ledger: 
 @pytest.mark.asyncio
 @pytest.mark.skipif(is_regtest, reason="only works with FakeWallet")
 async def test_mint_finalization_failure_rolls_back(ledger: Ledger, monkeypatch):
-    """A failure while finalizing a mint rolls back outputs and resets the quote to PAID."""
+    """A failure or cancellation during mint finalization rolls back outputs and accounting."""
+    import asyncio
+
     quote = await ledger.mint_quote(PostMintQuoteRequest(amount=8, unit="sat"))
     assert (await ledger.get_mint_quote(quote.quote)).state == MintQuoteState.paid
     outputs, _ = make_outputs(ledger, 8, Unit.sat)
+    balance_before, _ = await ledger.crud.get_balance(
+        db=ledger.db, keyset=ledger.keyset
+    )
     submitted_states = []
     original_submit = ledger.events.submit
 
@@ -764,28 +769,133 @@ async def test_mint_finalization_failure_rolls_back(ledger: Ledger, monkeypatch)
 
     update_mint_quote = ledger.crud.update_mint_quote
 
-    async def fail_on_issued(*, quote, db, conn=None):
-        if quote.state == MintQuoteState.issued:
-            raise RuntimeError("failed to persist issued quote state")
+    async def fail_after_issued_write(*, quote, db, conn=None):
         await update_mint_quote(quote=quote, db=db, conn=conn)
+        if quote.state == MintQuoteState.issued:
+            raise RuntimeError("failed to finalize mint quote")
 
-    monkeypatch.setattr(ledger.events, "submit", record_submit)
-    monkeypatch.setattr(ledger.crud, "update_mint_quote", fail_on_issued)
-    with pytest.raises(RuntimeError, match="failed to persist issued quote state"):
-        await ledger.mint(outputs=outputs, quote_id=quote.quote)
-    monkeypatch.undo()
+    with monkeypatch.context() as m:
+        m.setattr(ledger.events, "submit", record_submit)
+        m.setattr(ledger.crud, "update_mint_quote", fail_after_issued_write)
+        with pytest.raises(RuntimeError, match="failed to finalize mint quote"):
+            await ledger.mint(outputs=outputs, quote_id=quote.quote)
 
     assert MintQuoteState.issued not in submitted_states
     _, signatures = await ledger.restore(outputs)
     assert signatures == []
+    assert (await ledger.crud.get_balance(db=ledger.db, keyset=ledger.keyset))[
+        0
+    ] == balance_before
     assert (await ledger.get_mint_quote(quote.quote)).state == MintQuoteState.paid
 
-    promises = await ledger.mint(outputs=outputs, quote_id=quote.quote)
+    async def cancel_after_issued_write(*, quote, db, conn=None):
+        await update_mint_quote(quote=quote, db=db, conn=conn)
+        if quote.state == MintQuoteState.issued:
+            raise asyncio.CancelledError()
+
+    with monkeypatch.context() as m:
+        m.setattr(ledger.crud, "update_mint_quote", cancel_after_issued_write)
+        with pytest.raises(asyncio.CancelledError):
+            await ledger.mint(outputs=outputs, quote_id=quote.quote)
+
+    _, signatures = await ledger.restore(outputs)
+    assert signatures == []
+    assert (await ledger.get_mint_quote(quote.quote)).state == MintQuoteState.paid
+
+    with monkeypatch.context() as m:
+        m.setattr(ledger.events, "submit", record_submit)
+        promises = await ledger.mint(outputs=outputs, quote_id=quote.quote)
+
     assert len(promises) == len(outputs)
+    assert submitted_states == [MintQuoteState.issued]
+    assert (await ledger.crud.get_balance(db=ledger.db, keyset=ledger.keyset))[
+        0
+    ] == balance_before + 8
     with pytest.raises(QuoteAlreadyIssuedError):
         await ledger.mint(
             outputs=make_outputs(ledger, 8, Unit.sat)[0], quote_id=quote.quote
         )
+
+
+@pytest.mark.asyncio
+@pytest.mark.skipif(is_regtest, reason="only works with FakeWallet")
+async def test_mint_lost_commit_ack_recovers_issued_result(ledger: Ledger, monkeypatch):
+    """If the issuance commit succeeds before a connection error, mint returns the committed signatures."""
+    from contextlib import asynccontextmanager
+
+    quote = await ledger.mint_quote(PostMintQuoteRequest(amount=8, unit="sat"))
+    assert (await ledger.get_mint_quote(quote.quote)).state == MintQuoteState.paid
+    outputs, _ = make_outputs(ledger, 8, Unit.sat)
+    balance_before, _ = await ledger.crud.get_balance(
+        db=ledger.db, keyset=ledger.keyset
+    )
+    submitted_states = []
+    original_submit = ledger.events.submit
+    original_get_connection = ledger.db.get_connection
+    dropped_once = False
+
+    async def record_submit(event):
+        if getattr(event, "quote", None) == quote.quote:
+            submitted_states.append(event.state)
+        await original_submit(event)
+
+    @asynccontextmanager
+    async def drop_after_locked_commit(conn=None, locks=None):
+        nonlocal dropped_once
+        async with original_get_connection(conn, locks=locks) as active_conn:
+            yield active_conn
+        if conn is None and locks and not dropped_once:
+            dropped_once = True
+            raise RuntimeError("lost commit acknowledgement")
+
+    with monkeypatch.context() as m:
+        m.setattr(ledger.events, "submit", record_submit)
+        m.setattr(ledger.db, "get_connection", drop_after_locked_commit)
+        promises = await ledger.mint(outputs=outputs, quote_id=quote.quote)
+
+    assert dropped_once
+    assert len(promises) == len(outputs)
+    assert submitted_states == [MintQuoteState.issued]
+    assert (await ledger.get_mint_quote(quote.quote)).state == MintQuoteState.issued
+    assert (await ledger.crud.get_balance(db=ledger.db, keyset=ledger.keyset))[
+        0
+    ] == balance_before + 8
+
+
+@pytest.mark.asyncio
+@pytest.mark.skipif(is_regtest, reason="only works with FakeWallet")
+async def test_mint_concurrent_duplicate_outputs_raises_protocol_error(ledger: Ledger):
+    """Concurrent mints sharing blinded outputs fail with OutputsAlreadySignedError and keep the losing quote PAID."""
+    import asyncio
+
+    q1 = await ledger.mint_quote(PostMintQuoteRequest(amount=8, unit="sat"))
+    q2 = await ledger.mint_quote(PostMintQuoteRequest(amount=8, unit="sat"))
+    assert (await ledger.get_mint_quote(q1.quote)).state == MintQuoteState.paid
+    assert (await ledger.get_mint_quote(q2.quote)).state == MintQuoteState.paid
+    outputs, _ = make_outputs(ledger, 8, Unit.sat)
+    balance_before, _ = await ledger.crud.get_balance(
+        db=ledger.db, keyset=ledger.keyset
+    )
+
+    results = await asyncio.gather(
+        ledger.mint(outputs=outputs, quote_id=q1.quote),
+        ledger.mint(outputs=outputs, quote_id=q2.quote),
+        return_exceptions=True,
+    )
+    successes = [r for r in results if not isinstance(r, BaseException)]
+    errors = [r for r in results if isinstance(r, BaseException)]
+
+    assert len(successes) == 1
+    assert len(errors) == 1
+    assert isinstance(errors[0], OutputsAlreadySignedError)
+    assert (await ledger.crud.get_balance(db=ledger.db, keyset=ledger.keyset))[
+        0
+    ] == balance_before + 8
+    states = {
+        (await ledger.get_mint_quote(q1.quote)).state,
+        (await ledger.get_mint_quote(q2.quote)).state,
+    }
+    assert states == {MintQuoteState.issued, MintQuoteState.paid}
 
 
 # TODO: test keeps running forever, needs to be fixed
