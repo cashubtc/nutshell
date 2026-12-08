@@ -210,6 +210,15 @@ class LedgerCrud(ABC):
     ) -> None: ...
 
     @abstractmethod
+    async def get_blinded_messages_mint_id(
+        self,
+        *,
+        db: Database,
+        mint_id: str,
+        conn: Optional[Connection] = None,
+    ) -> List[BlindedMessage]: ...
+
+    @abstractmethod
     async def get_blinded_messages_melt_id(
         self,
         *,
@@ -397,6 +406,23 @@ class LedgerCrudSqlite(LedgerCrud):
                 "order_index": order_index,
             },
         )
+
+    async def get_blinded_messages_mint_id(
+        self,
+        *,
+        db: Database,
+        mint_id: str,
+        conn: Optional[Connection] = None,
+    ) -> List[BlindedMessage]:
+        rows = await (conn or db).fetchall(
+            f"""
+            SELECT * from {db.table_with_schema("promises")}
+            WHERE mint_quote = :mint_id
+            ORDER BY order_index ASC, b_ ASC
+            """,
+            {"mint_id": mint_id},
+        )
+        return [BlindedMessage.from_row(r) for r in rows] if rows else []
 
     async def get_blinded_messages_melt_id(
         self,
@@ -964,10 +990,10 @@ class LedgerCrudSqlite(LedgerCrud):
         if not balance_delta and not fees_delta:
             return
         await (conn or db).execute(
-            f"""INSERT INTO {db.table_with_schema('keyset_accounting')}
+            f"""INSERT INTO {db.table_with_schema("keyset_accounting")}
                 (event_id, keyset_id, balance_delta, fees_delta)
                 SELECT :event_id, id, :balance_delta, :fees_delta
-                FROM {db.table_with_schema('keysets')} WHERE id = :keyset_id""",
+                FROM {db.table_with_schema("keysets")} WHERE id = :keyset_id""",
             {
                 "event_id": uuid.uuid4().hex,
                 "keyset_id": keyset.id,
@@ -1033,7 +1059,7 @@ class LedgerCrudSqlite(LedgerCrud):
             suffix = " FOR UPDATE SKIP LOCKED" if db.type == POSTGRES else ""
             rows = await conn.fetchall(
                 f"""SELECT event_id, keyset_id, balance_delta, fees_delta
-                    FROM {db.table_with_schema('keyset_accounting')}
+                    FROM {db.table_with_schema("keyset_accounting")}
                     ORDER BY event_id LIMIT :batch_size{suffix}""",
                 {"batch_size": batch_size},
             )
@@ -1046,7 +1072,7 @@ class LedgerCrudSqlite(LedgerCrud):
                 )
             for keyset_id, (balance, fees) in sorted(totals.items()):
                 result = await conn.execute(
-                    f"""UPDATE {db.table_with_schema('keysets')}
+                    f"""UPDATE {db.table_with_schema("keysets")}
                         SET balance = balance + :balance,
                             fees_paid = fees_paid + :fees
                         WHERE id = :id""",

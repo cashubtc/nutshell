@@ -830,6 +830,7 @@ async def test_mint_lost_commit_ack_recovers_issued_result(ledger: Ledger, monke
         db=ledger.db, keyset=ledger.keyset
     )
     submitted_states = []
+    recovery_lock_tables = []
     original_submit = ledger.events.submit
     original_get_connection = ledger.db.get_connection
     dropped_once = False
@@ -842,6 +843,8 @@ async def test_mint_lost_commit_ack_recovers_issued_result(ledger: Ledger, monke
     @asynccontextmanager
     async def drop_after_locked_commit(conn=None, locks=None):
         nonlocal dropped_once
+        if dropped_once and conn is None:
+            recovery_lock_tables.append([lock.table for lock in (locks or ())])
         async with original_get_connection(conn, locks=locks) as active_conn:
             yield active_conn
         if conn is None and locks and not dropped_once:
@@ -854,6 +857,7 @@ async def test_mint_lost_commit_ack_recovers_issued_result(ledger: Ledger, monke
         promises = await ledger.mint(outputs=outputs, quote_id=quote.quote)
 
     assert dropped_once
+    assert recovery_lock_tables == [["mint_quotes"]]
     assert len(promises) == len(outputs)
     assert submitted_states == [MintQuoteState.issued]
     assert (await ledger.get_mint_quote(quote.quote)).state == MintQuoteState.issued
@@ -864,33 +868,261 @@ async def test_mint_lost_commit_ack_recovers_issued_result(ledger: Ledger, monke
 
 @pytest.mark.asyncio
 @pytest.mark.skipif(is_regtest, reason="only works with FakeWallet")
-async def test_mint_concurrent_duplicate_outputs_raises_protocol_error(ledger: Ledger):
-    """Concurrent mints sharing blinded outputs fail with OutputsAlreadySignedError and keep the losing quote PAID."""
+async def test_mint_failed_commit_rolls_back(ledger: Ledger, monkeypatch):
+    """If transaction exit fails and rolls back, mint surfaces the error and leaves the quote retryable."""
+    from contextlib import asynccontextmanager
+
+    quote = await ledger.mint_quote(PostMintQuoteRequest(amount=8, unit="sat"))
+    assert (await ledger.get_mint_quote(quote.quote)).state == MintQuoteState.paid
+    outputs, _ = make_outputs(ledger, 8, Unit.sat)
+    balance_before, _ = await ledger.crud.get_balance(
+        db=ledger.db, keyset=ledger.keyset
+    )
+    submitted_states = []
+    original_submit = ledger.events.submit
+    original_get_connection = ledger.db.get_connection
+    failed_once = False
+
+    async def record_submit(event):
+        if getattr(event, "quote", None) == quote.quote:
+            submitted_states.append(event.state)
+        await original_submit(event)
+
+    @asynccontextmanager
+    async def fail_during_commit(conn=None, locks=None):
+        nonlocal failed_once
+        async with original_get_connection(conn, locks=locks) as active_conn:
+            yield active_conn
+            if conn is None and locks and not failed_once:
+                failed_once = True
+                raise RuntimeError("commit failed")
+
+    with monkeypatch.context() as m:
+        m.setattr(ledger.events, "submit", record_submit)
+        m.setattr(ledger.db, "get_connection", fail_during_commit)
+        with pytest.raises(RuntimeError, match="commit failed"):
+            await ledger.mint(outputs=outputs, quote_id=quote.quote)
+
+    assert failed_once
+    assert submitted_states == []
+    _, signatures = await ledger.restore(outputs)
+    assert signatures == []
+    assert (await ledger.get_mint_quote(quote.quote)).state == MintQuoteState.paid
+    assert (await ledger.crud.get_balance(db=ledger.db, keyset=ledger.keyset))[
+        0
+    ] == balance_before
+
+    with monkeypatch.context() as m:
+        m.setattr(ledger.events, "submit", record_submit)
+        promises = await ledger.mint(outputs=outputs, quote_id=quote.quote)
+
+    assert len(promises) == len(outputs)
+    assert submitted_states == [MintQuoteState.issued]
+    assert (await ledger.get_mint_quote(quote.quote)).state == MintQuoteState.issued
+    assert (await ledger.crud.get_balance(db=ledger.db, keyset=ledger.keyset))[
+        0
+    ] == balance_before + 8
+
+
+@pytest.mark.asyncio
+@pytest.mark.skipif(is_regtest, reason="only works with FakeWallet")
+async def test_mint_commit_cancellation_delivers_issued_event(
+    ledger: Ledger, monkeypatch
+):
+    """Task cancellation before commit rolls back, while cancellation during commit still delivers ISSUED."""
     import asyncio
+    from contextlib import asynccontextmanager
+
+    quote = await ledger.mint_quote(PostMintQuoteRequest(amount=8, unit="sat"))
+    assert (await ledger.get_mint_quote(quote.quote)).state == MintQuoteState.paid
+    outputs, _ = make_outputs(ledger, 8, Unit.sat)
+    balance_before, _ = await ledger.crud.get_balance(
+        db=ledger.db, keyset=ledger.keyset
+    )
+    submitted_states = []
+    original_submit = ledger.events.submit
+    original_update_mint_quote = ledger.crud.update_mint_quote
+    original_get_connection = ledger.db.get_connection
+
+    async def record_submit(event):
+        if getattr(event, "quote", None) == quote.quote:
+            submitted_states.append(event.state)
+        await original_submit(event)
+
+    pre_commit_ready = asyncio.Event()
+    pre_commit_wait = asyncio.Event()
+
+    async def pause_before_commit(*, quote, db, conn=None):
+        await original_update_mint_quote(quote=quote, db=db, conn=conn)
+        if quote.state == MintQuoteState.issued:
+            pre_commit_ready.set()
+            await pre_commit_wait.wait()
+
+    with monkeypatch.context() as m:
+        m.setattr(ledger.events, "submit", record_submit)
+        m.setattr(ledger.crud, "update_mint_quote", pause_before_commit)
+        early_task = asyncio.create_task(
+            ledger.mint(outputs=outputs, quote_id=quote.quote)
+        )
+        await asyncio.wait_for(pre_commit_ready.wait(), timeout=5)
+        early_task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await early_task
+
+    assert submitted_states == []
+    _, signatures = await ledger.restore(outputs)
+    assert signatures == []
+    assert (await ledger.get_mint_quote(quote.quote)).state == MintQuoteState.paid
+    assert (await ledger.crud.get_balance(db=ledger.db, keyset=ledger.keyset))[
+        0
+    ] == balance_before
+
+    commit_done = asyncio.Event()
+    release_close = asyncio.Event()
+    paused_once = False
+
+    @asynccontextmanager
+    async def pause_after_commit(conn=None, locks=None):
+        nonlocal paused_once
+        async with original_get_connection(conn, locks=locks) as active_conn:
+            yield active_conn
+        if conn is None and locks and not paused_once:
+            paused_once = True
+            commit_done.set()
+            await release_close.wait()
+
+    with monkeypatch.context() as m:
+        m.setattr(ledger.events, "submit", record_submit)
+        m.setattr(ledger.db, "get_connection", pause_after_commit)
+        commit_task = asyncio.create_task(
+            ledger.mint(outputs=outputs, quote_id=quote.quote)
+        )
+        await asyncio.wait_for(commit_done.wait(), timeout=5)
+        commit_task.cancel()
+        await asyncio.sleep(0)
+        release_close.set()
+        with pytest.raises(asyncio.CancelledError):
+            await commit_task
+
+    assert submitted_states == [MintQuoteState.issued]
+    _, signatures = await ledger.restore(outputs)
+    assert len(signatures) == len(outputs)
+    assert (await ledger.get_mint_quote(quote.quote)).state == MintQuoteState.issued
+    assert (await ledger.crud.get_balance(db=ledger.db, keyset=ledger.keyset))[
+        0
+    ] == balance_before + 8
+
+
+@pytest.mark.asyncio
+@pytest.mark.skipif(is_regtest, reason="only works with FakeWallet")
+async def test_mint_commit_recovery_verifies_quote_output_association(
+    ledger: Ledger, monkeypatch
+):
+    """Recovery does not treat another quote's matching outputs as a committed issuance for the failed quote."""
+    from contextlib import asynccontextmanager
 
     q1 = await ledger.mint_quote(PostMintQuoteRequest(amount=8, unit="sat"))
     q2 = await ledger.mint_quote(PostMintQuoteRequest(amount=8, unit="sat"))
     assert (await ledger.get_mint_quote(q1.quote)).state == MintQuoteState.paid
     assert (await ledger.get_mint_quote(q2.quote)).state == MintQuoteState.paid
-    outputs, _ = make_outputs(ledger, 8, Unit.sat)
+    outputs_a, _ = make_outputs(ledger, 8, Unit.sat)
+    outputs_b, _ = make_outputs(ledger, 8, Unit.sat)
+    q1_events = []
+    original_submit = ledger.events.submit
+    original_get_connection = ledger.db.get_connection
+    intercepted = False
+
+    async def record_submit(event):
+        if getattr(event, "quote", None) == q1.quote:
+            q1_events.append(event.state)
+        await original_submit(event)
+
+    @asynccontextmanager
+    async def rollback_then_interleave(conn=None, locks=None):
+        nonlocal intercepted
+        if conn is None and locks and not intercepted:
+            intercepted = True
+            try:
+                async with original_get_connection(conn, locks=locks) as active_conn:
+                    yield active_conn
+                    raise RuntimeError("rolled back at commit")
+            except RuntimeError:
+                await ledger.mint(outputs=outputs_b, quote_id=q1.quote)
+                await ledger.mint(outputs=outputs_a, quote_id=q2.quote)
+                raise
+            return
+        async with original_get_connection(conn, locks=locks) as active_conn:
+            yield active_conn
+
+    with monkeypatch.context() as m:
+        m.setattr(ledger.events, "submit", record_submit)
+        m.setattr(ledger.db, "get_connection", rollback_then_interleave)
+        with pytest.raises(RuntimeError, match="rolled back at commit"):
+            await ledger.mint(outputs=outputs_a, quote_id=q1.quote)
+
+    assert q1_events == [MintQuoteState.issued]
+
+
+@pytest.mark.asyncio
+@pytest.mark.skipif(is_regtest, reason="only works with FakeWallet")
+async def test_mint_concurrent_duplicate_outputs_raises_protocol_error(
+    ledger: Ledger, monkeypatch
+):
+    """Concurrent multi-output mints sharing blinded outputs in opposite orders store keys deterministically and fail cleanly."""
+    import asyncio
+
+    q1 = await ledger.mint_quote(PostMintQuoteRequest(amount=12, unit="sat"))
+    q2 = await ledger.mint_quote(PostMintQuoteRequest(amount=12, unit="sat"))
+    assert (await ledger.get_mint_quote(q1.quote)).state == MintQuoteState.paid
+    assert (await ledger.get_mint_quote(q2.quote)).state == MintQuoteState.paid
+    out_8 = _output(ledger, 8, "concurrent-dup-8")
+    out_4 = _output(ledger, 4, "concurrent-dup-4")
+    outputs_forward = [out_8, out_4] if out_8.B_ > out_4.B_ else [out_4, out_8]
+    outputs_reverse = list(reversed(outputs_forward))
     balance_before, _ = await ledger.crud.get_balance(
         db=ledger.db, keyset=ledger.keyset
     )
+    inserted_by_quote: dict[str, list[tuple[str, int]]] = {}
+    original_store = ledger.crud.store_blinded_message
 
-    results = await asyncio.gather(
-        ledger.mint(outputs=outputs, quote_id=q1.quote),
-        ledger.mint(outputs=outputs, quote_id=q2.quote),
-        return_exceptions=True,
-    )
+    async def record_store(*, mint_id=None, b_="", order_index=0, **kwargs):
+        if mint_id in {q1.quote, q2.quote}:
+            inserted_by_quote.setdefault(mint_id, []).append((b_, order_index))
+        return await original_store(
+            mint_id=mint_id, b_=b_, order_index=order_index, **kwargs
+        )
+
+    with monkeypatch.context() as m:
+        m.setattr(ledger.crud, "store_blinded_message", record_store)
+        r1, r2 = await asyncio.gather(
+            ledger.mint(outputs=outputs_forward, quote_id=q1.quote),
+            ledger.mint(outputs=outputs_reverse, quote_id=q2.quote),
+            return_exceptions=True,
+        )
+
+    results = [r1, r2]
     successes = [r for r in results if not isinstance(r, BaseException)]
     errors = [r for r in results if isinstance(r, BaseException)]
 
     assert len(successes) == 1
     assert len(errors) == 1
     assert isinstance(errors[0], OutputsAlreadySignedError)
+    if not isinstance(r1, BaseException):
+        winner_quote, winner_outputs, winner_promises = q1.quote, outputs_forward, r1
+    else:
+        assert not isinstance(r2, BaseException)
+        winner_quote, winner_outputs, winner_promises = q2.quote, outputs_reverse, r2
+
+    assert [p.amount for p in winner_promises] == [o.amount for o in winner_outputs]
+    winner_inserts = inserted_by_quote[winner_quote]
+    assert [b_ for b_, _ in winner_inserts] == sorted(o.B_ for o in winner_outputs)
+    stored_rows = await ledger.crud.get_blinded_messages_mint_id(
+        mint_id=winner_quote, db=ledger.db
+    )
+    assert [row.B_ for row in stored_rows] == [o.B_ for o in winner_outputs]
     assert (await ledger.crud.get_balance(db=ledger.db, keyset=ledger.keyset))[
         0
-    ] == balance_before + 8
+    ] == balance_before + 12
     states = {
         (await ledger.get_mint_quote(q1.quote)).state,
         (await ledger.get_mint_quote(q2.quote)).state,

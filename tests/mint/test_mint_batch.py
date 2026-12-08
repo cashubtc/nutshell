@@ -419,6 +419,97 @@ async def test_ledger_mint_batch_finalization_failure_rolls_back(
 
 
 @pytest.mark.asyncio
+async def test_ledger_mint_batch_failed_commit_does_not_misattribute_other_batches(
+    ledger: Ledger, wallet: Wallet, monkeypatch
+):
+    """A rolled-back batch commit does not treat overlapping batches as its own committed result."""
+    from contextlib import asynccontextmanager
+
+    from cashu.core.base import MintQuoteState
+
+    await wallet.load_mint()
+    q1 = await wallet.request_mint(64)
+    q2 = await wallet.request_mint(32)
+    q3 = await wallet.request_mint(32)
+    q4 = await wallet.request_mint(16)
+    for q in (q1, q2, q3, q4):
+        await pay_if_regtest(q.request)
+        assert (await ledger.get_mint_quote(q.quote)).state == MintQuoteState.paid
+        assert q.privkey
+
+    secrets_a, rs_a, _ = await wallet.generate_secrets_from_to(10100, 10101)
+    outputs_a, _ = wallet._construct_outputs([64, 32], secrets_a, rs_a)
+    secrets_b, rs_b, _ = await wallet.generate_secrets_from_to(10102, 10103)
+    outputs_b, _ = wallet._construct_outputs([16, 32], secrets_b, rs_b)
+
+    req_failed = PostMintBatchRequest(
+        quotes=[q1.quote, q2.quote],
+        quote_amounts=[64, 32],
+        outputs=outputs_a,
+        signatures=[
+            nut20.sign_mint_quote(q1.quote, outputs_a, q1.privkey),
+            nut20.sign_mint_quote(q2.quote, outputs_a, q2.privkey),
+        ],
+    )
+    req_other_1 = PostMintBatchRequest(
+        quotes=[q1.quote, q3.quote],
+        quote_amounts=[64, 32],
+        outputs=outputs_a,
+        signatures=[
+            nut20.sign_mint_quote(q1.quote, outputs_a, q1.privkey),
+            nut20.sign_mint_quote(q3.quote, outputs_a, q3.privkey),
+        ],
+    )
+    req_other_2 = PostMintBatchRequest(
+        quotes=[q4.quote, q2.quote],
+        quote_amounts=[16, 32],
+        outputs=outputs_b,
+        signatures=[
+            nut20.sign_mint_quote(q4.quote, outputs_b, q4.privkey),
+            nut20.sign_mint_quote(q2.quote, outputs_b, q2.privkey),
+        ],
+    )
+
+    submitted_states = []
+    original_submit = ledger.events.submit
+    original_get_connection = ledger.db.get_connection
+    intercepted = False
+
+    async def record_submit(event):
+        if getattr(event, "quote", None) in {q1.quote, q2.quote}:
+            submitted_states.append((event.quote, event.state))
+        await original_submit(event)
+
+    @asynccontextmanager
+    async def rollback_then_interleave(conn=None, locks=None):
+        nonlocal intercepted
+        if conn is None and locks and not intercepted:
+            intercepted = True
+            try:
+                async with original_get_connection(conn, locks=locks) as active_conn:
+                    yield active_conn
+                    raise RuntimeError("rolled back batch commit")
+            except RuntimeError:
+                await ledger.mint_batch(req_other_1)
+                await ledger.mint_batch(req_other_2)
+                raise
+            return
+        async with original_get_connection(conn, locks=locks) as active_conn:
+            yield active_conn
+
+    with monkeypatch.context() as m:
+        m.setattr(ledger.events, "submit", record_submit)
+        m.setattr(ledger.db, "get_connection", rollback_then_interleave)
+        with pytest.raises(RuntimeError, match="rolled back batch commit"):
+            await ledger.mint_batch(req_failed)
+
+    assert submitted_states == [
+        (q1.quote, MintQuoteState.issued),
+        (q2.quote, MintQuoteState.issued),
+    ]
+
+
+@pytest.mark.asyncio
 async def test_ledger_mint_batch_missing_signature_for_locked_quote(
     ledger: Ledger, wallet: Wallet
 ):
