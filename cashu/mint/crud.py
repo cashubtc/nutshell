@@ -166,6 +166,29 @@ class LedgerCrud(ABC):
         """Aggregate queued accounting; synchronous CRUD implementations need no work."""
         return 0
 
+    async def bump_keyset_balance_for_attempt(
+        self,
+        *,
+        db: Database,
+        keyset: MintKeyset,
+        amount: int,
+        event_id: str,
+        conn: Optional[Connection] = None,
+    ) -> bool:
+        """Record a balance delta; return True only when event_id is persisted as an attempt witness."""
+        await self.bump_keyset_balance(db=db, keyset=keyset, amount=amount, conn=conn)
+        return False
+
+    async def has_keyset_accounting_event(
+        self,
+        *,
+        db: Database,
+        event_id: str,
+        conn: Optional[Connection] = None,
+    ) -> bool:
+        """Return True when the persisted accounting journal contains event_id."""
+        return False
+
     @abstractmethod
     async def get_balance(
         self,
@@ -209,14 +232,16 @@ class LedgerCrud(ABC):
         conn: Optional[Connection] = None,
     ) -> None: ...
 
-    @abstractmethod
-    async def get_blinded_messages_mint_id(
+    async def get_mint_quote_outputs(
         self,
         *,
         db: Database,
         mint_id: str,
+        b_s: List[str],
         conn: Optional[Connection] = None,
-    ) -> List[BlindedMessage]: ...
+    ) -> Optional[List[Tuple[int, BlindedMessage]]]:
+        """Return (order_index, output) rows owned by mint_id for indexed b_s keys, or None if unsupported."""
+        return None
 
     @abstractmethod
     async def get_blinded_messages_melt_id(
@@ -407,22 +432,33 @@ class LedgerCrudSqlite(LedgerCrud):
             },
         )
 
-    async def get_blinded_messages_mint_id(
+    async def get_mint_quote_outputs(
         self,
         *,
         db: Database,
         mint_id: str,
+        b_s: List[str],
         conn: Optional[Connection] = None,
-    ) -> List[BlindedMessage]:
+    ) -> Optional[List[Tuple[int, BlindedMessage]]]:
+        if not b_s:
+            return []
+        placeholders = ",".join(f":b_{i}" for i in range(len(b_s)))
+        params: Dict[str, Any] = {"mint_id": mint_id}
+        params.update({f"b_{i}": b_ for i, b_ in enumerate(b_s)})
         rows = await (conn or db).fetchall(
             f"""
             SELECT * from {db.table_with_schema("promises")}
-            WHERE mint_quote = :mint_id
-            ORDER BY order_index ASC, b_ ASC
+            WHERE b_ IN ({placeholders}) AND mint_quote = :mint_id
             """,
-            {"mint_id": mint_id},
+            params,
         )
-        return [BlindedMessage.from_row(r) for r in rows] if rows else []
+        if not rows:
+            return []
+        result = [
+            (int(r["order_index"] or 0), BlindedMessage.from_row(r)) for r in rows
+        ]
+        result.sort(key=lambda item: (item[0], item[1].B_))
+        return result
 
     async def get_blinded_messages_melt_id(
         self,
@@ -985,22 +1021,24 @@ class LedgerCrudSqlite(LedgerCrud):
         keyset: MintKeyset,
         balance_delta: int = 0,
         fees_delta: int = 0,
+        event_id: Optional[str] = None,
         conn: Optional[Connection] = None,
-    ) -> None:
+    ) -> bool:
         if not balance_delta and not fees_delta:
-            return
-        await (conn or db).execute(
+            return False
+        result = await (conn or db).execute(
             f"""INSERT INTO {db.table_with_schema("keyset_accounting")}
                 (event_id, keyset_id, balance_delta, fees_delta)
                 SELECT :event_id, id, :balance_delta, :fees_delta
                 FROM {db.table_with_schema("keysets")} WHERE id = :keyset_id""",
             {
-                "event_id": uuid.uuid4().hex,
+                "event_id": event_id or uuid.uuid4().hex,
                 "keyset_id": keyset.id,
                 "balance_delta": balance_delta,
                 "fees_delta": fees_delta,
             },
         )
+        return bool(getattr(result, "rowcount", 1))
 
     async def bump_keyset_balance(
         self,
@@ -1013,6 +1051,45 @@ class LedgerCrudSqlite(LedgerCrud):
         await self._store_keyset_accounting(
             db=db, keyset=keyset, balance_delta=amount, conn=conn
         )
+
+    async def bump_keyset_balance_for_attempt(
+        self,
+        *,
+        db: Database,
+        keyset: MintKeyset,
+        amount: int,
+        event_id: str,
+        conn: Optional[Connection] = None,
+    ) -> bool:
+        if (
+            getattr(self.bump_keyset_balance, "__func__", None)
+            is not LedgerCrudSqlite.bump_keyset_balance
+        ):
+            await self.bump_keyset_balance(
+                db=db, keyset=keyset, amount=amount, conn=conn
+            )
+            return False
+        return await self._store_keyset_accounting(
+            db=db,
+            keyset=keyset,
+            balance_delta=amount,
+            event_id=event_id,
+            conn=conn,
+        )
+
+    async def has_keyset_accounting_event(
+        self,
+        *,
+        db: Database,
+        event_id: str,
+        conn: Optional[Connection] = None,
+    ) -> bool:
+        row = await (conn or db).fetchone(
+            f"""SELECT 1 FROM {db.table_with_schema("keyset_accounting")}
+                WHERE event_id = :event_id""",
+            {"event_id": event_id},
+        )
+        return row is not None
 
     async def try_debit_keyset_balance(
         self,

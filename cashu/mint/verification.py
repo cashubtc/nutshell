@@ -265,10 +265,15 @@ class LedgerVerification(
         Returns:
             result (List[BlindedMessage]): List of booleans indicating whether each output was already stored before
         """
-        async with self.db.get_connection(conn) as conn:
-            promises = await self.crud.get_outputs(
-                b_s=[output.B_ for output in outputs], db=self.db, conn=conn
+        if not outputs:
+            return []
+        b_s = list(
+            dict.fromkeys(
+                self._normalize_blinded_message_b(output.B_) for output in outputs
             )
+        )
+        async with self.db.get_connection(conn) as conn:
+            promises = await self.crud.get_outputs(b_s=b_s, db=self.db, conn=conn)
         return promises
 
     def _verify_secret_criteria(self, proof: Proof) -> Literal[True]:
@@ -326,17 +331,26 @@ class LedgerVerification(
             return False
         return True
 
+    def _normalize_blinded_message_b(self, b_: str) -> str:
+        """Return the canonical compressed lowercase hex encoding of a blinded point."""
+        if any(ch.isspace() for ch in b_):
+            raise TransactionError("invalid blinded message.")
+        try:
+            return PublicKey(bytes.fromhex(b_)).format().hex()
+        except ValueError as exc:
+            raise TransactionError("invalid blinded message.") from exc
+
     def _verify_no_duplicate_outputs(self, outputs: List[BlindedMessage]) -> bool:
-        B_s = [od.B_ for od in outputs]
-        if len(B_s) != len(list(set(B_s))):
+        B_s = [self._normalize_blinded_message_b(od.B_) for od in outputs]
+        if len(B_s) != len(set(B_s)):
             return False
         return True
 
     def _verify_blinded_message(self, output: BlindedMessage) -> bool:
         """Verifies that a blinded message is a valid curve point."""
         try:
-            PublicKey(bytes.fromhex(output.B_))
-        except ValueError:
+            self._normalize_blinded_message_b(output.B_)
+        except TransactionError:
             return False
         return True
 

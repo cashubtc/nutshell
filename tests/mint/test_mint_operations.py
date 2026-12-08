@@ -1116,10 +1116,15 @@ async def test_mint_concurrent_duplicate_outputs_raises_protocol_error(
     assert [p.amount for p in winner_promises] == [o.amount for o in winner_outputs]
     winner_inserts = inserted_by_quote[winner_quote]
     assert [b_ for b_, _ in winner_inserts] == sorted(o.B_ for o in winner_outputs)
-    stored_rows = await ledger.crud.get_blinded_messages_mint_id(
-        mint_id=winner_quote, db=ledger.db
+    stored_rows = await ledger.crud.get_mint_quote_outputs(
+        mint_id=winner_quote,
+        b_s=[o.B_ for o in winner_outputs],
+        db=ledger.db,
     )
-    assert [row.B_ for row in stored_rows] == [o.B_ for o in winner_outputs]
+    assert stored_rows is not None
+    assert [(idx, row.B_) for idx, row in stored_rows] == [
+        (i, o.B_) for i, o in enumerate(winner_outputs)
+    ]
     assert (await ledger.crud.get_balance(db=ledger.db, keyset=ledger.keyset))[
         0
     ] == balance_before + 12
@@ -1128,6 +1133,351 @@ async def test_mint_concurrent_duplicate_outputs_raises_protocol_error(
         (await ledger.get_mint_quote(q2.quote)).state,
     }
     assert states == {MintQuoteState.issued, MintQuoteState.paid}
+
+
+@pytest.mark.asyncio
+@pytest.mark.skipif(is_regtest, reason="only works with FakeWallet")
+async def test_mint_normalizes_blinded_message_hex_across_storage_and_signing(
+    ledger: Ledger,
+):
+    """Non-canonical uppercase blinded output hex uses the same canonical key for duplicate checks, storage, signing, and restore."""
+    from cashu.core.errors import (
+        OutputsArePendingError,
+        TransactionDuplicateOutputsError,
+    )
+
+    pending_out = _output(ledger, 8, "canonical-pending-check")
+    await ledger.crud.store_blinded_message(
+        db=ledger.db,
+        amount=8,
+        b_=pending_out.B_,
+        id=pending_out.id,
+    )
+    q_blocked = await ledger.mint_quote(PostMintQuoteRequest(amount=8, unit="sat"))
+    assert (await ledger.get_mint_quote(q_blocked.quote)).state == MintQuoteState.paid
+
+    upper_pending = pending_out.model_copy(update={"B_": pending_out.B_.upper()})
+    with pytest.raises(OutputsArePendingError):
+        await ledger.mint(outputs=[upper_pending], quote_id=q_blocked.quote)
+    assert (await ledger.get_mint_quote(q_blocked.quote)).state == MintQuoteState.paid
+
+    q_dup = await ledger.mint_quote(PostMintQuoteRequest(amount=16, unit="sat"))
+    assert (await ledger.get_mint_quote(q_dup.quote)).state == MintQuoteState.paid
+    fresh_dup = _output(ledger, 8, "canonical-in-request-dup")
+    with pytest.raises(TransactionDuplicateOutputsError):
+        await ledger.mint(
+            outputs=[
+                fresh_dup,
+                fresh_dup.model_copy(update={"B_": fresh_dup.B_.upper()}),
+            ],
+            quote_id=q_dup.quote,
+        )
+
+    q_ok = await ledger.mint_quote(PostMintQuoteRequest(amount=8, unit="sat"))
+    assert (await ledger.get_mint_quote(q_ok.quote)).state == MintQuoteState.paid
+    fresh_out = _output(ledger, 8, "canonical-fresh-mint")
+    upper_fresh = fresh_out.model_copy(update={"B_": fresh_out.B_.upper()})
+    promises = await ledger.mint(outputs=[upper_fresh], quote_id=q_ok.quote)
+    assert len(promises) == 1
+
+    _, restored_lower = await ledger.restore([fresh_out])
+    _, restored_upper = await ledger.restore([upper_fresh])
+    assert [s.C_ for s in restored_lower] == [promises[0].C_]
+    assert [s.C_ for s in restored_upper] == [promises[0].C_]
+
+
+@pytest.mark.asyncio
+@pytest.mark.skipif(is_regtest, reason="only works with FakeWallet")
+async def test_mint_cancellation_handoff_shield_and_error_context(
+    ledger: Ledger, monkeypatch
+):
+    """Pending cancellation before commit rolls back without busy-waiting, and commit errors preserve cancellation."""
+    import asyncio
+    from contextlib import asynccontextmanager
+
+    import anyio
+
+    quote = await ledger.mint_quote(PostMintQuoteRequest(amount=8, unit="sat"))
+    assert (await ledger.get_mint_quote(quote.quote)).state == MintQuoteState.paid
+    outputs, _ = make_outputs(ledger, 8, Unit.sat)
+    balance_before, _ = await ledger.crud.get_balance(
+        db=ledger.db, keyset=ledger.keyset
+    )
+    original_update = ledger.crud.update_mint_quote
+    original_get_connection = ledger.db.get_connection
+
+    # 1. Worker becomes runnable ahead of parent right as cancellation is requested.
+    final_write_ready = asyncio.Event()
+    final_write_gate: asyncio.Future[None] = asyncio.get_running_loop().create_future()
+
+    async def gate_final_write(*, quote, db, conn=None):
+        await original_update(quote=quote, db=db, conn=conn)
+        if quote.state == MintQuoteState.issued:
+            final_write_ready.set()
+            await final_write_gate
+
+    with monkeypatch.context() as m:
+        m.setattr(ledger.crud, "update_mint_quote", gate_final_write)
+        mint_task = asyncio.create_task(
+            ledger.mint(outputs=outputs, quote_id=quote.quote)
+        )
+        await asyncio.wait_for(final_write_ready.wait(), timeout=5)
+        final_write_gate.set_result(None)
+        mint_task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await mint_task
+
+    assert (await ledger.get_mint_quote(quote.quote)).state == MintQuoteState.paid
+    _, signatures = await ledger.restore(outputs)
+    assert signatures == []
+    assert (await ledger.crud.get_balance(db=ledger.db, keyset=ledger.keyset))[
+        0
+    ] == balance_before
+
+    # 2. AnyIO scope cancellation during delayed rollback cleanup does not busy-wait.
+    anyio_ready = asyncio.Event()
+    shield_calls = 0
+    real_shield = asyncio.shield
+
+    def counting_shield(arg):
+        nonlocal shield_calls
+        if anyio_ready.is_set():
+            shield_calls += 1
+        return real_shield(arg)
+
+    @asynccontextmanager
+    async def slow_rollback_connection(conn=None, locks=None):
+        try:
+            async with original_get_connection(conn, locks=locks) as active_conn:
+                yield active_conn
+        finally:
+            if conn is None and locks:
+                await asyncio.sleep(0.03)
+
+    async def pause_for_anyio(*, quote, db, conn=None):
+        await original_update(quote=quote, db=db, conn=conn)
+        if quote.state == MintQuoteState.issued:
+            anyio_ready.set()
+            await asyncio.sleep(5)
+
+    with monkeypatch.context() as m:
+        m.setattr(asyncio, "shield", counting_shield)
+        m.setattr(ledger.db, "get_connection", slow_rollback_connection)
+        m.setattr(ledger.crud, "update_mint_quote", pause_for_anyio)
+        with anyio.CancelScope() as scope:
+
+            async def cancel_scope_soon():
+                await asyncio.wait_for(anyio_ready.wait(), timeout=5)
+                scope.cancel()
+
+            canceller = asyncio.create_task(cancel_scope_soon())
+            await ledger.mint(outputs=outputs, quote_id=quote.quote)
+        await canceller
+
+    assert scope.cancelled_caught
+    assert shield_calls <= 4
+    assert (await ledger.get_mint_quote(quote.quote)).state == MintQuoteState.paid
+
+    # 3. Worker commit error after caller cancellation propagates CancelledError with error context.
+    commit_entered = asyncio.Event()
+    fail_now = asyncio.Event()
+    seen_cancelled: list[asyncio.CancelledError] = []
+
+    @asynccontextmanager
+    async def fail_commit_after_cancel(conn=None, locks=None):
+        async with original_get_connection(conn, locks=locks) as active_conn:
+            yield active_conn
+            if conn is None and locks:
+                commit_entered.set()
+                await fail_now.wait()
+                raise RuntimeError("commit socket closed")
+
+    async def run_and_capture():
+        try:
+            return await ledger.mint(outputs=outputs, quote_id=quote.quote)
+        except asyncio.CancelledError as exc:
+            seen_cancelled.append(exc)
+            raise
+
+    with monkeypatch.context() as m:
+        m.setattr(ledger.db, "get_connection", fail_commit_after_cancel)
+        err_task = asyncio.create_task(run_and_capture())
+        await asyncio.wait_for(commit_entered.wait(), timeout=5)
+        err_task.cancel("caller-cancelled")
+        await asyncio.sleep(0)
+        fail_now.set()
+        with pytest.raises(asyncio.CancelledError):
+            await err_task
+
+    assert len(seen_cancelled) == 1
+    assert isinstance(seen_cancelled[0].__context__, RuntimeError)
+    assert (await ledger.get_mint_quote(quote.quote)).state == MintQuoteState.paid
+
+
+@pytest.mark.asyncio
+@pytest.mark.skipif(is_regtest, reason="only works with FakeWallet")
+async def test_mint_identical_retry_and_indexed_recovery_plan(
+    ledger: Ledger, monkeypatch
+):
+    """An identical retry after commit rollback does not make the failed attempt emit a duplicate ISSUED event, and recovery uses indexes."""
+    from contextlib import asynccontextmanager
+
+    quote = await ledger.mint_quote(PostMintQuoteRequest(amount=8, unit="sat"))
+    assert (await ledger.get_mint_quote(quote.quote)).state == MintQuoteState.paid
+    outputs, _ = make_outputs(ledger, 8, Unit.sat)
+    events = []
+    original_submit = ledger.events.submit
+    original_get_connection = ledger.db.get_connection
+    intercepted = False
+
+    async def record_submit(event):
+        if getattr(event, "quote", None) == quote.quote:
+            events.append(event.state)
+        await original_submit(event)
+
+    @asynccontextmanager
+    async def rollback_then_identical_retry(conn=None, locks=None):
+        nonlocal intercepted
+        if conn is None and locks and not intercepted:
+            intercepted = True
+            try:
+                async with original_get_connection(conn, locks=locks) as active_conn:
+                    yield active_conn
+                    raise RuntimeError("first attempt rolled back")
+            except RuntimeError:
+                await ledger.mint(outputs=outputs, quote_id=quote.quote)
+                raise
+            return
+        async with original_get_connection(conn, locks=locks) as active_conn:
+            yield active_conn
+
+    with monkeypatch.context() as m:
+        m.setattr(ledger.events, "submit", record_submit)
+        m.setattr(ledger.db, "get_connection", rollback_then_identical_retry)
+        with pytest.raises(RuntimeError, match="first attempt rolled back"):
+            await ledger.mint(outputs=outputs, quote_id=quote.quote)
+
+    assert events == [MintQuoteState.issued]
+
+    plan_accounting = await ledger.db.fetchall(
+        f"""EXPLAIN QUERY PLAN SELECT 1 FROM {ledger.db.table_with_schema("keyset_accounting")}
+            WHERE event_id = :event_id""",
+        {"event_id": "sample"},
+    )
+    plan_promises = await ledger.db.fetchall(
+        f"""EXPLAIN QUERY PLAN SELECT * FROM {ledger.db.table_with_schema("promises")}
+            WHERE b_ IN (:b_0) AND mint_quote = :mint_id""",
+        {"b_0": outputs[0].B_, "mint_id": quote.quote},
+    )
+    for plan in (plan_accounting, plan_promises):
+        details = " ".join(str(dict(row)) for row in plan).upper()
+        assert "SCAN" not in details
+        assert "TEMP B-TREE" not in details
+        assert "SEARCH" in details and "INDEX" in details
+
+
+@pytest.mark.asyncio
+@pytest.mark.skipif(is_regtest, reason="only works with FakeWallet")
+async def test_mint_output_lock_timeout_translates_to_outputs_pending(
+    ledger: Ledger, monkeypatch
+):
+    """A PostgreSQL 55P03 lock timeout while inserting contended outputs translates to OutputsArePendingError."""
+    from sqlalchemy.exc import DBAPIError
+
+    from cashu.core.errors import OutputsArePendingError
+
+    class FakeLockTimeoutError(Exception):
+        sqlstate = "55P03"
+
+    quote = await ledger.mint_quote(PostMintQuoteRequest(amount=8, unit="sat"))
+    assert (await ledger.get_mint_quote(quote.quote)).state == MintQuoteState.paid
+    outputs, _ = make_outputs(ledger, 8, Unit.sat)
+    balance_before, _ = await ledger.crud.get_balance(
+        db=ledger.db, keyset=ledger.keyset
+    )
+
+    async def timeout_on_store(**kwargs):
+        raise DBAPIError(
+            "INSERT INTO promises ...",
+            {},
+            FakeLockTimeoutError("canceling statement due to lock timeout"),
+        )
+
+    with monkeypatch.context() as m:
+        m.setattr(ledger.crud, "store_blinded_message", timeout_on_store)
+        with pytest.raises(OutputsArePendingError) as exc_info:
+            await ledger.mint(outputs=outputs, quote_id=quote.quote)
+        assert exc_info.value.code == 11004
+
+    assert (await ledger.get_mint_quote(quote.quote)).state == MintQuoteState.paid
+    assert (await ledger.crud.get_balance(db=ledger.db, keyset=ledger.keyset))[
+        0
+    ] == balance_before
+    promises = await ledger.mint(outputs=outputs, quote_id=quote.quote)
+    assert len(promises) == len(outputs)
+
+
+@pytest.mark.asyncio
+@pytest.mark.skipif(is_regtest, reason="only works with FakeWallet")
+async def test_custom_ledger_crud_subclass_without_recovery_overrides_instantiates(
+    ledger: Ledger, monkeypatch
+):
+    """A custom LedgerCrud implementing only the preexisting abstract methods remains instantiable and mints normally."""
+    from cashu.mint.crud import LedgerCrud
+
+    preexisting_abstract_methods = (
+        "bump_keyset_balance",
+        "bump_keyset_fees_paid",
+        "delete_blinded_messages_melt_id",
+        "get_all_melt_quotes_from_pending_proofs",
+        "get_balance",
+        "get_blind_signature",
+        "get_blind_signatures_melt_id",
+        "get_blinded_messages_melt_id",
+        "get_keyset",
+        "get_last_balance_log_entry",
+        "get_melt_quote",
+        "get_melt_quote_by_request",
+        "get_melt_quotes_by_checking_id",
+        "get_melt_quotes_by_request",
+        "get_mint_quote",
+        "get_mint_quote_by_request",
+        "get_outputs",
+        "get_pending_proofs_for_quote",
+        "get_proofs_pending",
+        "get_proofs_used",
+        "invalidate_proof",
+        "set_proof_pending",
+        "store_balance_log",
+        "store_blinded_message",
+        "store_keyset",
+        "store_melt_quote",
+        "store_mint_quote",
+        "try_debit_keyset_balance",
+        "unset_proof_pending",
+        "update_blinded_message_signature",
+        "update_keyset",
+        "update_melt_quote",
+        "update_mint_quote",
+    )
+    namespace = {
+        name: (lambda fn: lambda self, *a, **kw: fn(*a, **kw))(
+            getattr(ledger.crud, name)
+        )
+        for name in preexisting_abstract_methods
+    }
+    CustomCrud = type("CustomCrud", (LedgerCrud,), namespace)
+    adapter = CustomCrud()
+    assert isinstance(adapter, LedgerCrud)
+
+    quote = await ledger.mint_quote(PostMintQuoteRequest(amount=8, unit="sat"))
+    assert (await ledger.get_mint_quote(quote.quote)).state == MintQuoteState.paid
+    outputs, _ = make_outputs(ledger, 8, Unit.sat)
+    with monkeypatch.context() as m:
+        m.setattr(ledger, "crud", adapter)
+        m.setattr(ledger.db_write, "crud", adapter)
+        promises = await ledger.mint(outputs=outputs, quote_id=quote.quote)
+    assert len(promises) == len(outputs)
 
 
 # TODO: test keeps running forever, needs to be fixed

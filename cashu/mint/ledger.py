@@ -1,8 +1,11 @@
 import asyncio
 import time
 import traceback
+import uuid
+from contextvars import ContextVar
 from typing import Dict, List, Mapping, Optional, Sequence, Tuple
 
+import anyio
 import anyio.lowlevel
 import bolt11
 from loguru import logger
@@ -43,6 +46,7 @@ from ..core.errors import (
     LightningPaymentFailedError,
     MintingDisabledError,
     NotAllowedError,
+    OutputsArePendingError,
     QuoteAlreadyIssuedError,
     QuoteExpiredError,
     QuoteNotPaidError,
@@ -83,6 +87,10 @@ from .keysets import LedgerKeysets
 from .tasks import LedgerTasks
 from .verification import LedgerVerification
 from .watchdog import LedgerWatchdog
+
+_accounting_witness_var: ContextVar[Optional[List[str]]] = ContextVar(
+    "_accounting_witness_var", default=None
+)
 
 
 class Ledger(
@@ -904,19 +912,58 @@ class Ledger(
 
         return await self._issue_mint_quotes([quote_id], outputs)
 
+    @staticmethod
+    def _is_output_lock_conflict(exc: BaseException) -> bool:
+        """Return True when an output write failed due to lock timeout or contention."""
+        orig = getattr(exc, "orig", None)
+        sqlstate = getattr(orig, "sqlstate", None) or getattr(orig, "pgcode", None)
+        if sqlstate == "55P03":
+            return True
+        message = str(exc).lower()
+        return any(
+            marker in message
+            for marker in (
+                "55p03",
+                "lock timeout",
+                "lock_not_available",
+                "could not obtain lock",
+                "database is locked",
+            )
+        )
+
     async def _issue_mint_quotes(
         self,
         quote_ids: Sequence[str],
         outputs: List[BlindedMessage],
     ) -> List[BlindedSignature]:
         """Atomically store outputs, sign them, and finalize the mint quote state."""
+        await anyio.lowlevel.checkpoint_if_cancelled()
+        parent_task = asyncio.current_task()
         commit_started = False
+        cancelled_attempt = False
+        cancellation: Optional[asyncio.CancelledError] = None
+        shield_waiter: Optional[asyncio.Future[List[BlindedSignature]]] = None
+
+        def _caller_cancelled() -> bool:
+            return (
+                cancellation is not None
+                or (shield_waiter is not None and shield_waiter.cancelled())
+                or (
+                    parent_task is not None
+                    and (
+                        parent_task.cancelled()
+                        or bool(getattr(parent_task, "cancelling", lambda: 0)())
+                    )
+                )
+            )
 
         async def _attempt() -> List[BlindedSignature]:
-            nonlocal commit_started
+            nonlocal commit_started, cancelled_attempt
             issued_quotes: List[MintQuote] = []
             promises: List[BlindedSignature] = []
+            accounting_event_ids: List[str] = []
             pending_cancel: Optional[asyncio.CancelledError] = None
+            storing_outputs = False
             try:
                 async with self.db.get_connection(
                     locks=[mint_quotes_lock(quote_ids)]
@@ -927,28 +974,46 @@ class Ledger(
                         )
                     )
                     await self._verify_outputs_not_stored(outputs, conn=conn)
+                    storing_outputs = True
                     await self._store_blinded_messages(
                         outputs, mint_id=quote_ids[0], conn=conn
                     )
-                    promises = await self._sign_blinded_messages(outputs, conn)
+                    storing_outputs = False
+                    token = _accounting_witness_var.set(accounting_event_ids)
+                    try:
+                        promises = await self._sign_blinded_messages(outputs, conn)
+                    finally:
+                        _accounting_witness_var.reset(token)
                     issued_quotes = await self.db_write._mark_mint_quotes_issued(
                         locked_quotes, conn=conn
                     )
+                    if _caller_cancelled():
+                        cancelled_attempt = True
+                        raise asyncio.CancelledError()
                     commit_started = True
-            except IntegrityError:
-                await self._verify_outputs_not_stored(outputs)
+            except IntegrityError as exc:
+                if storing_outputs:
+                    await self._verify_outputs_not_stored(outputs)
+                    raise OutputsArePendingError() from exc
                 raise
             except asyncio.CancelledError as exc:
                 if not (
                     commit_started
-                    and await self._mint_commit_succeeded(quote_ids, outputs, promises)
+                    and await self._mint_commit_succeeded(
+                        quote_ids, outputs, promises, accounting_event_ids
+                    )
                 ):
                     raise
                 pending_cancel = exc
-            except Exception:
+            except Exception as exc:
+                if storing_outputs and self._is_output_lock_conflict(exc):
+                    await self._verify_outputs_not_stored(outputs)
+                    raise OutputsArePendingError() from exc
                 if not (
                     commit_started
-                    and await self._mint_commit_succeeded(quote_ids, outputs, promises)
+                    and await self._mint_commit_succeeded(
+                        quote_ids, outputs, promises, accounting_event_ids
+                    )
                 ):
                     raise
 
@@ -958,51 +1023,84 @@ class Ledger(
                 raise pending_cancel
             return promises
 
-        await anyio.lowlevel.checkpoint_if_cancelled()
         task = asyncio.create_task(_attempt())
-        outer_cancel: Optional[asyncio.CancelledError] = None
-        cancelled_attempt = False
-        while True:
-            try:
-                result = await asyncio.shield(task)
-                if outer_cancel is not None:
-                    raise outer_cancel
-                return result
-            except asyncio.CancelledError as exc:
-                if task.done():
-                    if outer_cancel is not None:
-                        raise outer_cancel
-                    raise
-                outer_cancel = exc
-                if not commit_started and not cancelled_attempt:
-                    cancelled_attempt = True
-                    task.cancel()
+        shield_waiter = asyncio.shield(task)
+        try:
+            return await shield_waiter
+        except asyncio.CancelledError as exc:
+            cancellation = exc
+
+        if not commit_started and not cancelled_attempt:
+            cancelled_attempt = True
+            task.cancel()
+
+        with anyio.CancelScope(shield=True):
+            while not task.done():
+                try:
+                    await asyncio.shield(task)
+                except asyncio.CancelledError as exc:
+                    if not task.done():
+                        cancellation = exc
+                except Exception:
+                    break
+
+        try:
+            if not task.cancelled():
+                worker_exc = task.exception()
+                if worker_exc is not None:
+                    raise worker_exc
+        except BaseException:
+            raise cancellation
+        raise cancellation
 
     async def _mint_commit_succeeded(
         self,
         quote_ids: Sequence[str],
         outputs: List[BlindedMessage],
         promises: List[BlindedSignature],
+        accounting_event_ids: Sequence[str],
     ) -> bool:
-        """Check whether a single-quote issuance committed before a lost commit response."""
-        if len(quote_ids) != 1 or not outputs or len(promises) != len(outputs):
+        """Check whether this issuance attempt committed before a lost commit response."""
+        if (
+            not quote_ids
+            or not outputs
+            or len(promises) != len(outputs)
+            or not accounting_event_ids
+        ):
             return False
-        quote_id = quote_ids[0]
+        canonical_bs = [
+            self._normalize_blinded_message_b(output.B_) for output in outputs
+        ]
         try:
             async with self.db.get_connection(
                 locks=[mint_quotes_lock(quote_ids)]
             ) as conn:
-                quote = await self.crud.get_mint_quote(
-                    quote_id=quote_id, db=self.db, conn=conn
+                for event_id in accounting_event_ids:
+                    if not await self.crud.has_keyset_accounting_event(
+                        db=self.db, event_id=event_id, conn=conn
+                    ):
+                        return False
+                for quote_id in quote_ids:
+                    quote = await self.crud.get_mint_quote(
+                        quote_id=quote_id, db=self.db, conn=conn
+                    )
+                    if not quote or not quote.issued:
+                        return False
+                stored = await self.crud.get_mint_quote_outputs(
+                    mint_id=quote_ids[0],
+                    b_s=canonical_bs,
+                    db=self.db,
+                    conn=conn,
                 )
-                if not quote or not quote.issued:
+                if stored is None:
                     return False
-                stored = await self.crud.get_blinded_messages_mint_id(
-                    mint_id=quote_id, db=self.db, conn=conn
-                )
-                return [(row.id, row.amount, row.B_, row.C_) for row in stored] == [
-                    (output.id, output.amount, output.B_, promise.C_)
-                    for output, promise in zip(outputs, promises)
+                return [
+                    (idx, row.id, row.amount, row.B_, row.C_) for idx, row in stored
+                ] == [
+                    (i, output.id, output.amount, b_hex, promise.C_)
+                    for i, (output, b_hex, promise) in enumerate(
+                        zip(outputs, canonical_bs, promises)
+                    )
                 ]
         except Exception:
             return False
@@ -1891,8 +1989,12 @@ class Ledger(
         async with self.db.get_connection() as conn:
             for output in outputs:
                 logger.trace(f"looking for promise: {output}")
+                try:
+                    b_hex = self._normalize_blinded_message_b(output.B_)
+                except TransactionError:
+                    b_hex = output.B_
                 promise = await self.crud.get_blind_signature(
-                    b_=output.B_, db=self.db, conn=conn
+                    b_=b_hex, db=self.db, conn=conn
                 )
                 if promise is not None:
                     promise.dleq = self._generate_dleq(output, promise)
@@ -1937,24 +2039,25 @@ class Ledger(
             keyset (Optional[MintKeyset], optional): Keyset to use. Uses default keyset if not given. Defaults to None.
             conn: (Optional[Connection], optional): Database connection to reuse. Will create a new one if not given. Defaults to None.
         """
-        ordered_outputs: List[Tuple[int, BlindedMessage, str]] = []
+        ordered_outputs: List[Tuple[int, BlindedMessage, str, str]] = []
         for i, output in enumerate(outputs):
             if output.id not in self.keysets:
                 raise TransactionError(f"keyset {output.id} not found")
             keyset = keyset or self.keysets[output.id]
             if output.id != keyset.id:
                 raise TransactionError("keyset id does not match output id")
-            ordered_outputs.append((i, output, keyset.id))
+            b_hex = self._normalize_blinded_message_b(output.B_)
+            ordered_outputs.append((i, output, keyset.id, b_hex))
 
         async with self.db.get_connection(conn) as conn:
-            for i, output, keyset_id in sorted(
-                ordered_outputs, key=lambda item: item[1].B_
+            for i, output, keyset_id, b_hex in sorted(
+                ordered_outputs, key=lambda item: item[3]
             ):
                 logger.trace(f"Storing blinded message with keyset {keyset_id}.")
                 await self.crud.store_blinded_message(
                     id=keyset_id,
                     amount=output.amount,
-                    b_=output.B_,
+                    b_=b_hex,
                     mint_id=mint_id,
                     melt_id=melt_id,
                     swap_id=swap_id,
@@ -1988,7 +2091,8 @@ class Ledger(
         signature_updates: List[Tuple[str, int, str]] = []
         issued_by_keyset: Dict[str, int] = {}
         for output in outputs:
-            B_ = PublicKey(bytes.fromhex(output.B_))
+            b_hex = self._normalize_blinded_message_b(output.B_)
+            B_ = PublicKey(bytes.fromhex(b_hex))
             if output.id not in self.keysets:
                 raise TransactionError(f"keyset {output.id} not found")
             keyset = self.keysets[output.id]
@@ -1998,7 +2102,6 @@ class Ledger(
             logger.trace(f"Generating promise with keyset {keyset_id}.")
             private_key_amount = keyset.private_keys[output.amount]
             C_, e, s = b_dhke.step2_bob(B_, private_key_amount)
-            b_hex = B_.format().hex()
             c_hex = C_.format().hex()
             signature_updates.append((b_hex, output.amount, c_hex))
             signatures.append(
@@ -2013,6 +2116,7 @@ class Ledger(
                 issued_by_keyset.get(keyset_id, 0) + output.amount
             )
 
+        witness_ids = _accounting_witness_var.get()
         async with self.db.get_connection(conn) as conn:
             for b_hex, amount, c_hex in sorted(
                 signature_updates, key=lambda item: item[0]
@@ -2028,11 +2132,23 @@ class Ledger(
                 logger.trace(f"crud: _generate_promise stored promise for {amount}")
 
             for keyset_id in sorted(issued_by_keyset):
-                await self.crud.bump_keyset_balance(
-                    db=self.db,
-                    keyset=self.keysets[keyset_id],
-                    amount=issued_by_keyset[keyset_id],
-                    conn=conn,
-                )
+                amount = issued_by_keyset[keyset_id]
+                if witness_ids is not None:
+                    event_id = uuid.uuid4().hex
+                    if await self.crud.bump_keyset_balance_for_attempt(
+                        db=self.db,
+                        keyset=self.keysets[keyset_id],
+                        amount=amount,
+                        event_id=event_id,
+                        conn=conn,
+                    ):
+                        witness_ids.append(event_id)
+                else:
+                    await self.crud.bump_keyset_balance(
+                        db=self.db,
+                        keyset=self.keysets[keyset_id],
+                        amount=amount,
+                        conn=conn,
+                    )
 
             return signatures

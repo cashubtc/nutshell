@@ -510,6 +510,67 @@ async def test_ledger_mint_batch_failed_commit_does_not_misattribute_other_batch
 
 
 @pytest.mark.asyncio
+async def test_ledger_mint_batch_lost_commit_ack_recovers_issued_result(
+    ledger: Ledger, wallet: Wallet, monkeypatch
+):
+    """A batch mint whose commit succeeded before a lost acknowledgement recovers its promises via the accounting witness."""
+    from contextlib import asynccontextmanager
+
+    from cashu.core.base import MintQuoteState
+
+    await wallet.load_mint()
+    q1 = await wallet.request_mint(64)
+    q2 = await wallet.request_mint(32)
+    for q in (q1, q2):
+        await pay_if_regtest(q.request)
+        assert (await ledger.get_mint_quote(q.quote)).state == MintQuoteState.paid
+        assert q.privkey
+
+    secrets, rs, _ = await wallet.generate_secrets_from_to(10110, 10111)
+    outputs, _ = wallet._construct_outputs([64, 32], secrets, rs)
+    req = PostMintBatchRequest(
+        quotes=[q1.quote, q2.quote],
+        quote_amounts=[64, 32],
+        outputs=outputs,
+        signatures=[
+            nut20.sign_mint_quote(q1.quote, outputs, q1.privkey),
+            nut20.sign_mint_quote(q2.quote, outputs, q2.privkey),
+        ],
+    )
+
+    submitted_states = []
+    original_submit = ledger.events.submit
+    original_get_connection = ledger.db.get_connection
+    dropped_once = False
+
+    async def record_submit(event):
+        if getattr(event, "quote", None) in {q1.quote, q2.quote}:
+            submitted_states.append((event.quote, event.state))
+        await original_submit(event)
+
+    @asynccontextmanager
+    async def drop_after_commit(conn=None, locks=None):
+        nonlocal dropped_once
+        async with original_get_connection(conn, locks=locks) as active_conn:
+            yield active_conn
+        if conn is None and locks and not dropped_once:
+            dropped_once = True
+            raise RuntimeError("lost batch commit acknowledgement")
+
+    with monkeypatch.context() as m:
+        m.setattr(ledger.events, "submit", record_submit)
+        m.setattr(ledger.db, "get_connection", drop_after_commit)
+        promises = await ledger.mint_batch(req)
+
+    assert dropped_once
+    assert [p.amount for p in promises] == [64, 32]
+    assert submitted_states == [
+        (q1.quote, MintQuoteState.issued),
+        (q2.quote, MintQuoteState.issued),
+    ]
+
+
+@pytest.mark.asyncio
 async def test_ledger_mint_batch_missing_signature_for_locked_quote(
     ledger: Ledger, wallet: Wallet
 ):
