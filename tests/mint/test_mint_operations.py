@@ -1,13 +1,20 @@
 import pytest
 import pytest_asyncio
 
-from cashu.core.base import BlindedMessage, MeltQuoteState, MintQuoteState, Proof
+from cashu.core.base import (
+    BlindedMessage,
+    MeltQuoteState,
+    MintQuoteState,
+    Proof,
+    Unit,
+)
 from cashu.core.crypto.b_dhke import hash_to_curve, step1_alice
 from cashu.core.errors import (
     InvoiceAlreadyPaidError,
     MintingDisabledError,
     OutputsAlreadySignedError,
     ProofsAlreadySpentError,
+    QuoteAlreadyIssuedError,
     QuoteExpiredError,
     QuotePendingError,
     TransactionError,
@@ -27,6 +34,7 @@ from tests.helpers import (
     is_regtest,
     pay_if_regtest,
 )
+from tests.mint.invoice_amount_helpers import make_outputs
 
 
 async def assert_err(f, msg):
@@ -736,6 +744,47 @@ async def test_mint_pending_quote_raises_quote_pending(wallet1: Wallet, ledger: 
     finally:
         await ledger.db_write._unset_mint_quote_pending(
             mint_quote.quote, MintQuoteState.paid
+        )
+
+
+@pytest.mark.asyncio
+@pytest.mark.skipif(is_regtest, reason="only works with FakeWallet")
+async def test_mint_finalization_failure_rolls_back(ledger: Ledger, monkeypatch):
+    """A failure while finalizing a mint rolls back outputs and resets the quote to PAID."""
+    quote = await ledger.mint_quote(PostMintQuoteRequest(amount=8, unit="sat"))
+    assert (await ledger.get_mint_quote(quote.quote)).state == MintQuoteState.paid
+    outputs, _ = make_outputs(ledger, 8, Unit.sat)
+    submitted_states = []
+    original_submit = ledger.events.submit
+
+    async def record_submit(event):
+        if getattr(event, "quote", None) == quote.quote:
+            submitted_states.append(event.state)
+        await original_submit(event)
+
+    update_mint_quote = ledger.crud.update_mint_quote
+
+    async def fail_on_issued(*, quote, db, conn=None):
+        if quote.state == MintQuoteState.issued:
+            raise RuntimeError("failed to persist issued quote state")
+        await update_mint_quote(quote=quote, db=db, conn=conn)
+
+    monkeypatch.setattr(ledger.events, "submit", record_submit)
+    monkeypatch.setattr(ledger.crud, "update_mint_quote", fail_on_issued)
+    with pytest.raises(RuntimeError, match="failed to persist issued quote state"):
+        await ledger.mint(outputs=outputs, quote_id=quote.quote)
+    monkeypatch.undo()
+
+    assert MintQuoteState.issued not in submitted_states
+    _, signatures = await ledger.restore(outputs)
+    assert signatures == []
+    assert (await ledger.get_mint_quote(quote.quote)).state == MintQuoteState.paid
+
+    promises = await ledger.mint(outputs=outputs, quote_id=quote.quote)
+    assert len(promises) == len(outputs)
+    with pytest.raises(QuoteAlreadyIssuedError):
+        await ledger.mint(
+            outputs=make_outputs(ledger, 8, Unit.sat)[0], quote_id=quote.quote
         )
 
 

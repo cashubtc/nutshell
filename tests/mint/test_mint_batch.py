@@ -299,10 +299,12 @@ def test_mint_batch_and_check_validation():
 
 
 @pytest.mark.asyncio
-async def test_ledger_mint_batch_post_sign_failure_leaves_pending(
+async def test_ledger_mint_batch_finalization_failure_rolls_back(
     ledger: Ledger, wallet: Wallet, monkeypatch
 ):
+    """A failure while finalizing a batch mint rolls back outputs and resets quotes to PAID."""
     from cashu.core.base import MintQuoteState
+    from cashu.core.errors import QuoteAlreadyIssuedError
 
     await wallet.load_mint()
     mint_quote1 = await wallet.request_mint(64)
@@ -311,7 +313,7 @@ async def test_ledger_mint_batch_post_sign_failure_leaves_pending(
     await pay_if_regtest(mint_quote1.request)
     await pay_if_regtest(mint_quote2.request)
 
-    secrets, rs, derivation_paths = await wallet.generate_secrets_from_to(10000, 10001)
+    secrets, rs, _ = await wallet.generate_secrets_from_to(10000, 10001)
     outputs, rs = wallet._construct_outputs([64, 32], secrets, rs)
 
     assert mint_quote1.privkey
@@ -320,18 +322,14 @@ async def test_ledger_mint_batch_post_sign_failure_leaves_pending(
     sig1 = nut20.sign_mint_quote(mint_quote1.quote, outputs, mint_quote1.privkey)
     sig2 = nut20.sign_mint_quote(mint_quote2.quote, outputs, mint_quote2.privkey)
 
-    original_unset_mint_quotes_pending = ledger.db_write._unset_mint_quotes_pending
+    update_mint_quote = ledger.crud.update_mint_quote
 
-    async def mock_unset_mint_quotes_pending(quote_ids, state):
-        if state == MintQuoteState.issued:
-            raise Exception("failed to acquire database lock on mint_quotes")
-        return await original_unset_mint_quotes_pending(quote_ids, state)
+    async def fail_on_issued(*, quote, db, conn=None):
+        if quote.state == MintQuoteState.issued:
+            raise RuntimeError("failed to persist issued quote state")
+        await update_mint_quote(quote=quote, db=db, conn=conn)
 
-    monkeypatch.setattr(
-        ledger.db_write,
-        "_unset_mint_quotes_pending",
-        mock_unset_mint_quotes_pending,
-    )
+    monkeypatch.setattr(ledger.crud, "update_mint_quote", fail_on_issued)
 
     req = PostMintBatchRequest(
         quotes=[mint_quote1.quote, mint_quote2.quote],
@@ -340,39 +338,33 @@ async def test_ledger_mint_batch_post_sign_failure_leaves_pending(
         signatures=[sig1, sig2],
     )
 
-    # Calling mint_batch should raise our simulated exception
-    with pytest.raises(Exception) as exc:
+    with pytest.raises(RuntimeError, match="failed to persist issued quote state"):
         await ledger.mint_batch(req)
-    assert "failed to acquire database lock on mint_quotes" in str(exc.value)
+    monkeypatch.undo()
 
-    # Verify that the quotes are left in PENDING state (not reverted to PAID)
-    q1 = await ledger.get_mint_quote(mint_quote1.quote)
-    q2 = await ledger.get_mint_quote(mint_quote2.quote)
-    assert q1 is not None
-    assert q2 is not None
-    assert q1.state == MintQuoteState.pending
-    assert q2.state == MintQuoteState.pending
+    _, signatures = await ledger.restore(outputs)
+    assert signatures == []
+    for quote_id in (mint_quote1.quote, mint_quote2.quote):
+        quote = await ledger.get_mint_quote(quote_id)
+        assert quote.state == MintQuoteState.paid
 
-    # Re-minting with the same quotes should fail because they are PENDING (which prevents double-issuance)
-    monkeypatch.undo()  # restore original unset_mint_quotes_pending so we can attempt a normal mint, but it should fail on pending check
+    promises = await ledger.mint_batch(req)
+    assert len(promises) == len(outputs)
 
-    secrets2, rs2, derivation_paths2 = await wallet.generate_secrets_from_to(
-        10002, 10003
-    )
+    secrets2, rs2, _ = await wallet.generate_secrets_from_to(10002, 10003)
     outputs2, rs2 = wallet._construct_outputs([64, 32], secrets2, rs2)
-    sig1_2 = nut20.sign_mint_quote(mint_quote1.quote, outputs2, mint_quote1.privkey)
-    sig2_2 = nut20.sign_mint_quote(mint_quote2.quote, outputs2, mint_quote2.privkey)
-
     req2 = PostMintBatchRequest(
         quotes=[mint_quote1.quote, mint_quote2.quote],
         quote_amounts=[64, 32],
         outputs=outputs2,
-        signatures=[sig1_2, sig2_2],
+        signatures=[
+            nut20.sign_mint_quote(mint_quote1.quote, outputs2, mint_quote1.privkey),
+            nut20.sign_mint_quote(mint_quote2.quote, outputs2, mint_quote2.privkey),
+        ],
     )
 
-    with pytest.raises(Exception) as exc:
+    with pytest.raises(QuoteAlreadyIssuedError):
         await ledger.mint_batch(req2)
-    assert "mint quote already pending" in str(exc.value)
 
 
 @pytest.mark.asyncio

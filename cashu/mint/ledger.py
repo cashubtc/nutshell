@@ -72,7 +72,7 @@ from ..lightning.base import (
 from ..mint.crud import LedgerCrudSqlite
 from .conditions import LedgerSpendingConditions
 from .db.lease import maintain_melt_lease
-from .db.locks import ProofLockOptions
+from .db.locks import ProofLockOptions, mint_quotes_lock
 from .db.read import DbReadHelper
 from .db.write import DbWriteHelper
 from .events.events import LedgerEventManager
@@ -903,17 +903,24 @@ class Ledger(
                 raise TransactionError("amount to mint does not match quote amount")
             if not self._verify_mint_quote_witness(quote, outputs, signature):
                 raise QuoteSignatureInvalidError()
-            await self._store_blinded_messages(outputs, mint_id=quote_id)
-            promises = await self._sign_blinded_messages(outputs)
+            async with self.db.get_connection(
+                locks=[mint_quotes_lock([quote_id])]
+            ) as conn:
+                await self._store_blinded_messages(outputs, mint_id=quote_id, conn=conn)
+                promises = await self._sign_blinded_messages(outputs, conn)
+                issued_quote = await self.db_write._unset_mint_quote_pending(
+                    quote_id=quote_id,
+                    state=MintQuoteState.issued,
+                    conn=conn,
+                    emit_events=False,
+                )
         except Exception as e:
             await self.db_write._unset_mint_quote_pending(
                 quote_id=quote_id, state=previous_state
             )
             raise e
-        await self.db_write._unset_mint_quote_pending(
-            quote_id=quote_id, state=MintQuoteState.issued
-        )
 
+        await self.events.submit(issued_quote)
         return promises
 
     async def mint_batch(
@@ -1023,12 +1030,19 @@ class Ledger(
         quotes = await self.db_write._set_mint_quotes_pending(quote_ids=payload.quotes)
 
         try:
-            # Store all blinded messages
-            await self._store_blinded_messages(
-                payload.outputs, mint_id=payload.quotes[0]
-            )
-            promises = await self._sign_blinded_messages(payload.outputs)
-
+            async with self.db.get_connection(
+                locks=[mint_quotes_lock(payload.quotes)]
+            ) as conn:
+                await self._store_blinded_messages(
+                    payload.outputs, mint_id=payload.quotes[0], conn=conn
+                )
+                promises = await self._sign_blinded_messages(payload.outputs, conn)
+                issued_quotes = await self.db_write._unset_mint_quotes_pending(
+                    quote_ids=payload.quotes,
+                    state=MintQuoteState.issued,
+                    conn=conn,
+                    emit_events=False,
+                )
         except Exception as e:
             # Revert pending status
             await self.db_write._unset_mint_quotes_pending(
@@ -1036,10 +1050,8 @@ class Ledger(
             )
             raise e
 
-        # Set all quotes to issued
-        await self.db_write._unset_mint_quotes_pending(
-            quote_ids=payload.quotes, state=MintQuoteState.issued
-        )
+        for issued_quote in issued_quotes:
+            await self.events.submit(issued_quote)
 
         return promises
 
