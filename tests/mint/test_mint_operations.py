@@ -1238,6 +1238,61 @@ async def test_mint_normalizes_blinded_message_hex_across_storage_and_signing(
     assert [s.C_ for s in restored_melt_lower] == [change_promises[0].C_]
     assert [s.C_ for s in restored_melt_upper] == [change_promises[0].C_]
 
+    # Arbitrary mixed-case legacy reservations and signed rows are matched when queried in lowercase.
+    mixed_base = _output(ledger, 8, "legacy-mixed-case-reservation")
+    mixed_stored = "".join(
+        ch.upper() if idx % 2 else ch for idx, ch in enumerate(mixed_base.B_)
+    )
+    assert mixed_stored not in {mixed_base.B_, mixed_base.B_.upper()}
+    await ledger.crud.store_blinded_message(
+        db=ledger.db,
+        amount=8,
+        b_=mixed_stored,
+        id=mixed_base.id,
+    )
+    with pytest.raises(OutputsArePendingError):
+        await ledger.mint(outputs=[mixed_base], quote_id=q_legacy.quote)
+
+    # Pending legacy melt containing differently cased aliases of the same point settles deterministically.
+    mint_alias_inv = await ledger.mint_quote(
+        PostMintQuoteRequest(amount=16, unit="sat")
+    )
+    melt_alias_quote = await ledger.melt_quote(
+        PostMeltQuoteRequest(request=mint_alias_inv.request, unit="sat")
+    )
+    alias_point = _output(ledger, 1, "legacy-melt-alias-point")
+    alias_mixed = "".join(
+        ch.upper() if idx % 2 else ch for idx, ch in enumerate(alias_point.B_)
+    )
+    await ledger.crud.store_blinded_message(
+        db=ledger.db,
+        amount=1,
+        b_=alias_mixed,
+        id=alias_point.id,
+        melt_id=melt_alias_quote.quote,
+        order_index=0,
+    )
+    await ledger.crud.store_blinded_message(
+        db=ledger.db,
+        amount=1,
+        b_=alias_point.B_.upper(),
+        id=alias_point.id,
+        melt_id=melt_alias_quote.quote,
+        order_index=1,
+    )
+    loaded_aliases = await ledger.crud.get_blinded_messages_melt_id(
+        db=ledger.db, melt_id=melt_alias_quote.quote, signed=False
+    )
+    alias_promises = await ledger._generate_change_promises(
+        fee_provided=12,
+        fee_paid=0,
+        outputs=loaded_aliases,
+        melt_id=melt_alias_quote.quote,
+    )
+    assert [p.amount for p in alias_promises] == [8, 4]
+    _, restored_from_lower = await ledger.restore([alias_point])
+    assert len(restored_from_lower) == 1
+
 
 @pytest.mark.asyncio
 @pytest.mark.skipif(is_regtest, reason="only works with FakeWallet")
@@ -1586,6 +1641,28 @@ async def test_custom_ledger_crud_subclass_without_recovery_overrides_instantiat
         m.setattr(ledger.db_write, "crud", adapter)
         promises = await ledger.mint(outputs=outputs, quote_id=quote.quote)
     assert len(promises) == len(outputs)
+
+
+@pytest.mark.asyncio
+@pytest.mark.skipif(is_regtest, reason="only works with FakeWallet")
+async def test_mint_unpersisted_keyset_accounting_zero_rows_rolls_back(ledger: Ledger):
+    """If an in-memory keyset has no persisted row for accounting, issuance raises and rolls back."""
+    transient_keyset = await ledger.activate_keyset(
+        derivation_path="m/0'/0'/99'", autosave=False
+    )
+    try:
+        quote = await ledger.mint_quote(PostMintQuoteRequest(amount=8, unit="sat"))
+        assert (await ledger.get_mint_quote(quote.quote)).state == MintQuoteState.paid
+        B_, _ = step1_alice("unpersisted-keyset-output")
+        output = BlindedMessage(id=transient_keyset.id, amount=8, B_=B_.format().hex())
+        with pytest.raises(TransactionError, match="keyset"):
+            await ledger.mint(outputs=[output], quote_id=quote.quote)
+
+        assert (await ledger.get_mint_quote(quote.quote)).state == MintQuoteState.paid
+        _, restored = await ledger.restore([output])
+        assert restored == []
+    finally:
+        ledger.keysets.pop(transient_keyset.id, None)
 
 
 # TODO: test keeps running forever, needs to be fixed

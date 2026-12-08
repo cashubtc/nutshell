@@ -267,15 +267,22 @@ class LedgerVerification(
         """
         if not outputs:
             return []
-        b_s = list(
-            dict.fromkeys(
-                key
-                for output in outputs
-                for key in self._lookup_blinded_message_keys(output.B_)
-            )
-        )
+        exact_bs: List[str] = []
+        lower_bs: List[str] = []
+        for output in outputs:
+            exact_bs.extend(self._lookup_blinded_message_keys(output.B_))
+            comp_lower, uncomp_lower = self._blinded_point_encodings(output.B_)
+            lower_bs.append(comp_lower)
+            lower_bs.append(uncomp_lower)
+        dedup_exact = list(dict.fromkeys(exact_bs))
+        dedup_lower = list(dict.fromkeys(lower_bs))
         async with self.db.get_connection(conn) as conn:
-            promises = await self.crud.get_outputs(b_s=b_s, db=self.db, conn=conn)
+            promises = await self.crud.get_outputs_for_blinded_keys(
+                exact_bs=dedup_exact,
+                lower_bs=dedup_lower,
+                db=self.db,
+                conn=conn,
+            )
         return promises
 
     def _verify_secret_criteria(self, proof: Proof) -> Literal[True]:
@@ -333,14 +340,19 @@ class LedgerVerification(
             return False
         return True
 
-    def _normalize_blinded_message_b(self, b_: str) -> str:
-        """Return the canonical compressed lowercase hex encoding of a blinded point."""
+    def _blinded_point_encodings(self, b_: str) -> Tuple[str, str]:
+        """Return canonical lowercase (compressed, uncompressed) hex encodings for a blinded point."""
         if any(ch.isspace() for ch in b_):
             raise TransactionError("invalid blinded message.")
         try:
-            return PublicKey(bytes.fromhex(b_)).format().hex()
+            point = PublicKey(bytes.fromhex(b_))
         except ValueError as exc:
             raise TransactionError("invalid blinded message.") from exc
+        return point.format(compressed=True).hex(), point.format(compressed=False).hex()
+
+    def _normalize_blinded_message_b(self, b_: str) -> str:
+        """Return the canonical compressed lowercase hex encoding of a blinded point."""
+        return self._blinded_point_encodings(b_)[0]
 
     def _lookup_blinded_message_keys(self, b_: str) -> List[str]:
         """Return indexed candidate keys covering canonical and legacy pre-upgrade spellings."""

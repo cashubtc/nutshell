@@ -3,7 +3,7 @@ import time
 import traceback
 import uuid
 from contextvars import ContextVar
-from typing import Dict, List, Mapping, Optional, Sequence, Tuple
+from typing import Dict, List, Mapping, NamedTuple, Optional, Sequence, Tuple
 
 import anyio
 import anyio.lowlevel
@@ -94,6 +94,21 @@ _accounting_witness_var: ContextVar[Optional[List[str]]] = ContextVar(
 _melt_signing_id_var: ContextVar[Optional[str]] = ContextVar(
     "_melt_signing_id_var", default=None
 )
+
+
+class _PendingOutputWrite(NamedTuple):
+    order_index: int
+    output: BlindedMessage
+    keyset_id: str
+    canonical_b: str
+
+
+class _PendingSignatureWrite(NamedTuple):
+    order_index: int
+    canonical_b: str
+    raw_b: str
+    amount: int
+    c_hex: str
 
 
 class Ledger(
@@ -381,7 +396,12 @@ class Ledger(
         # we need to imprint these amounts into the blanket outputs
         for i in range(len(outputs)):
             outputs[i].amount = return_amounts_sorted[i]  # type: ignore
-        if not self._verify_no_duplicate_outputs(outputs):
+        has_duplicates = (
+            len({od.B_ for od in outputs}) != len(outputs)
+            if melt_id is not None
+            else not self._verify_no_duplicate_outputs(outputs)
+        )
+        if has_duplicates:
             raise TransactionError("duplicate promises.")
 
         if sum([b.amount for b in outputs]) > overpaid_fee:
@@ -2020,15 +2040,17 @@ class Ledger(
                 logger.trace(f"looking for promise: {output}")
                 try:
                     candidate_bs = self._lookup_blinded_message_keys(output.B_)
+                    comp_lower, uncomp_lower = self._blinded_point_encodings(output.B_)
+                    lower_bs = list(dict.fromkeys((comp_lower, uncomp_lower)))
                 except TransactionError:
                     candidate_bs = [output.B_]
-                promise = None
-                for b_key in candidate_bs:
-                    promise = await self.crud.get_blind_signature(
-                        b_=b_key, db=self.db, conn=conn
-                    )
-                    if promise is not None:
-                        break
+                    lower_bs = []
+                promise = await self.crud.get_blind_signature_for_point(
+                    candidate_bs=candidate_bs,
+                    lower_bs=lower_bs,
+                    db=self.db,
+                    conn=conn,
+                )
                 if promise is not None:
                     promise.dleq = self._generate_dleq(output, promise)
                     signatures.append(promise)
@@ -2072,7 +2094,7 @@ class Ledger(
             keyset (Optional[MintKeyset], optional): Keyset to use. Uses default keyset if not given. Defaults to None.
             conn: (Optional[Connection], optional): Database connection to reuse. Will create a new one if not given. Defaults to None.
         """
-        ordered_outputs: List[Tuple[int, BlindedMessage, str, str]] = []
+        ordered_outputs: List[_PendingOutputWrite] = []
         for i, output in enumerate(outputs):
             if output.id not in self.keysets:
                 raise TransactionError(f"keyset {output.id} not found")
@@ -2080,25 +2102,30 @@ class Ledger(
             if output.id != keyset.id:
                 raise TransactionError("keyset id does not match output id")
             b_hex = self._normalize_blinded_message_b(output.B_)
-            ordered_outputs.append((i, output, keyset.id, b_hex))
+            ordered_outputs.append(
+                _PendingOutputWrite(
+                    order_index=i,
+                    output=output,
+                    keyset_id=keyset.id,
+                    canonical_b=b_hex,
+                )
+            )
 
         async with self.db.get_connection(conn) as conn:
-            for i, output, keyset_id, b_hex in sorted(
-                ordered_outputs, key=lambda item: item[3]
-            ):
-                logger.trace(f"Storing blinded message with keyset {keyset_id}.")
+            for item in sorted(ordered_outputs, key=lambda entry: entry.canonical_b):
+                logger.trace(f"Storing blinded message with keyset {item.keyset_id}.")
                 await self.crud.store_blinded_message(
-                    id=keyset_id,
-                    amount=output.amount,
-                    b_=b_hex,
+                    id=item.keyset_id,
+                    amount=item.output.amount,
+                    b_=item.canonical_b,
                     mint_id=mint_id,
                     melt_id=melt_id,
                     swap_id=swap_id,
-                    order_index=i,
+                    order_index=item.order_index,
                     db=self.db,
                     conn=conn,
                 )
-                logger.trace(f"Stored blinded message for {output.amount}")
+                logger.trace(f"Stored blinded message for {item.output.amount}")
 
     async def _sign_blinded_messages(
         self,
@@ -2121,9 +2148,9 @@ class Ledger(
             list[BlindedSignature]: Generated BlindedSignatures.
         """
         signatures: List[BlindedSignature] = []
-        signature_updates: List[Tuple[str, str, int, str]] = []
+        signature_updates: List[_PendingSignatureWrite] = []
         issued_by_keyset: Dict[str, int] = {}
-        for output in outputs:
+        for i, output in enumerate(outputs):
             b_hex = self._normalize_blinded_message_b(output.B_)
             B_ = PublicKey(bytes.fromhex(b_hex))
             if output.id not in self.keysets:
@@ -2136,7 +2163,15 @@ class Ledger(
             private_key_amount = keyset.private_keys[output.amount]
             C_, e, s = b_dhke.step2_bob(B_, private_key_amount)
             c_hex = C_.format().hex()
-            signature_updates.append((b_hex, output.B_, output.amount, c_hex))
+            signature_updates.append(
+                _PendingSignatureWrite(
+                    order_index=i,
+                    canonical_b=b_hex,
+                    raw_b=output.B_,
+                    amount=output.amount,
+                    c_hex=c_hex,
+                )
+            )
             signatures.append(
                 BlindedSignature(
                     id=keyset_id,
@@ -2152,29 +2187,35 @@ class Ledger(
         witness_ids = _accounting_witness_var.get()
         melt_signing_id = _melt_signing_id_var.get()
         async with self.db.get_connection(conn) as conn:
-            for b_hex, raw_b, amount, c_hex in sorted(
-                signature_updates, key=lambda item: item[0]
+            for item in sorted(
+                signature_updates,
+                key=lambda entry: (entry.canonical_b, entry.raw_b, entry.order_index),
             ):
-                logger.trace(f"crud: _generate_promise storing promise for {amount}")
+                logger.trace(
+                    f"crud: _generate_promise storing promise for {item.amount}"
+                )
                 if melt_signing_id is not None:
                     await self.crud.update_melt_blinded_message_signature(
                         melt_id=melt_signing_id,
-                        amount=amount,
-                        raw_b=raw_b,
-                        normalized_b=b_hex,
-                        c_=c_hex,
+                        amount=item.amount,
+                        raw_b=item.raw_b,
+                        normalized_b=item.canonical_b,
+                        c_=item.c_hex,
+                        order_index=item.order_index,
                         db=self.db,
                         conn=conn,
                     )
                 else:
                     await self.crud.update_blinded_message_signature(
-                        amount=amount,
-                        b_=b_hex,
-                        c_=c_hex,
+                        amount=item.amount,
+                        b_=item.canonical_b,
+                        c_=item.c_hex,
                         db=self.db,
                         conn=conn,
                     )
-                logger.trace(f"crud: _generate_promise stored promise for {amount}")
+                logger.trace(
+                    f"crud: _generate_promise stored promise for {item.amount}"
+                )
 
             for keyset_id in sorted(issued_by_keyset):
                 amount = issued_by_keyset[keyset_id]

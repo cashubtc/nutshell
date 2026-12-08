@@ -22,6 +22,27 @@ from ..core.db import (
     Database,
     LockOptions,
 )
+from ..core.errors import TransactionError
+
+
+def _hex_prefix_ranges(hex_lower: str, max_alpha: int = 3) -> List[Tuple[str, str]]:
+    """Build case-insensitive B-tree index prefix bounds covering all mixed-case variants of hex_lower."""
+    prefixes = [""]
+    alphas = 0
+    pos = 0
+    for ch in hex_lower:
+        if "a" <= ch <= "f":
+            if alphas == max_alpha:
+                break
+            prefixes = [p + ch for p in prefixes] + [p + ch.upper() for p in prefixes]
+            alphas += 1
+        else:
+            prefixes = [p + ch for p in prefixes]
+        pos += 1
+    rem = len(hex_lower) - pos
+    if rem == 0:
+        return [(p, p) for p in prefixes]
+    return [(p + ("0" * rem), p + ("g" * rem)) for p in prefixes]
 
 
 def _proof_from_row(row: Any) -> Proof:
@@ -241,6 +262,7 @@ class LedgerCrud(ABC):
         raw_b: str,
         normalized_b: str,
         c_: str,
+        order_index: int = 0,
         conn: Optional[Connection] = None,
     ) -> None:
         """Sign the promise row owned by melt_id, preserving custom CRUD compatibility."""
@@ -287,6 +309,21 @@ class LedgerCrud(ABC):
         conn: Optional[Connection] = None,
     ) -> Optional[BlindedSignature]: ...
 
+    async def get_blind_signature_for_point(
+        self,
+        *,
+        db: Database,
+        candidate_bs: List[str],
+        lower_bs: List[str],
+        conn: Optional[Connection] = None,
+    ) -> Optional[BlindedSignature]:
+        """Look up a signed promise across canonical and legacy mixed-case encodings."""
+        for b_key in candidate_bs:
+            sig = await self.get_blind_signature(db=db, b_=b_key, conn=conn)
+            if sig is not None:
+                return sig
+        return None
+
     @abstractmethod
     async def get_outputs(
         self,
@@ -295,6 +332,17 @@ class LedgerCrud(ABC):
         b_s: List[str],
         conn: Optional[Connection] = None,
     ) -> List[BlindedMessage]: ...
+
+    async def get_outputs_for_blinded_keys(
+        self,
+        *,
+        db: Database,
+        exact_bs: List[str],
+        lower_bs: List[str],
+        conn: Optional[Connection] = None,
+    ) -> List[BlindedMessage]:
+        """Look up stored outputs across canonical and legacy mixed-case encodings."""
+        return await self.get_outputs(db=db, b_s=exact_bs, conn=conn)
 
     @abstractmethod
     async def store_mint_quote(
@@ -572,6 +620,7 @@ class LedgerCrudSqlite(LedgerCrud):
         raw_b: str,
         normalized_b: str,
         c_: str,
+        order_index: int = 0,
         conn: Optional[Connection] = None,
     ) -> None:
         if (
@@ -582,17 +631,21 @@ class LedgerCrudSqlite(LedgerCrud):
                 db=db, amount=amount, b_=raw_b, c_=c_, conn=conn
             )
             return
-        candidates = list(dict.fromkeys((raw_b, normalized_b)))
-        placeholders = ",".join(f":b_{i}" for i in range(len(candidates)))
-        params: Dict[str, Any] = {"melt_id": melt_id}
-        params.update({f"b_{i}": key for i, key in enumerate(candidates)})
         existing = await (conn or db).fetchone(
             f"""
             SELECT b_ from {db.table_with_schema("promises")}
-            WHERE b_ IN ({placeholders}) AND melt_quote = :melt_id
+            WHERE b_ = :b_ AND melt_quote = :melt_id
             """,
-            params,
+            {"b_": raw_b, "melt_id": melt_id},
         )
+        if existing is None and normalized_b != raw_b:
+            existing = await (conn or db).fetchone(
+                f"""
+                SELECT b_ from {db.table_with_schema("promises")}
+                WHERE b_ = :b_ AND melt_quote = :melt_id
+                """,
+                {"b_": normalized_b, "melt_id": melt_id},
+            )
         if existing is None:
             raise ValueError("blinded message does not exist")
         owned_b = str(existing["b_"])
@@ -639,6 +692,49 @@ class LedgerCrudSqlite(LedgerCrud):
         )
         return BlindedSignature.from_row(row) if row else None  # type: ignore
 
+    async def get_blind_signature_for_point(
+        self,
+        *,
+        db: Database,
+        candidate_bs: List[str],
+        lower_bs: List[str],
+        conn: Optional[Connection] = None,
+    ) -> Optional[BlindedSignature]:
+        for b_key in candidate_bs:
+            sig = await self.get_blind_signature(db=db, b_=b_key, conn=conn)
+            if sig is not None:
+                return sig
+        if (
+            not lower_bs
+            or getattr(self.get_blind_signature, "__func__", None)
+            is not LedgerCrudSqlite.get_blind_signature
+        ):
+            return None
+        range_clauses: List[str] = []
+        lower_placeholders: List[str] = []
+        params: Dict[str, Any] = {}
+        r_idx = 0
+        for c_idx, low_b in enumerate(lower_bs):
+            lower_placeholders.append(f":low_{c_idx}")
+            params[f"low_{c_idx}"] = low_b
+            max_alpha = 2 if len(low_b) > 66 else 3
+            for lo, hi in _hex_prefix_ranges(low_b, max_alpha=max_alpha):
+                range_clauses.append(f"(b_ >= :lo_{r_idx} AND b_ <= :hi_{r_idx})")
+                params[f"lo_{r_idx}"] = lo
+                params[f"hi_{r_idx}"] = hi
+                r_idx += 1
+        row = await (conn or db).fetchone(
+            f"""
+            SELECT * from {db.table_with_schema("promises")}
+            WHERE ({" OR ".join(range_clauses)})
+                AND LOWER(b_) IN ({", ".join(lower_placeholders)})
+                AND c_ IS NOT NULL
+            ORDER BY order_index ASC, b_ ASC
+            """,
+            params,
+        )
+        return BlindedSignature.from_row(row) if row else None  # type: ignore
+
     async def get_outputs(
         self,
         *,
@@ -655,6 +751,54 @@ class LedgerCrudSqlite(LedgerCrud):
         )
         # could be unsigned (BlindedMessage) or signed (BlindedSignature), but BlindedMessage is a subclass of BlindedSignature
         return [BlindedMessage.from_row(r) for r in rows] if rows else []  # type: ignore
+
+    async def get_outputs_for_blinded_keys(
+        self,
+        *,
+        db: Database,
+        exact_bs: List[str],
+        lower_bs: List[str],
+        conn: Optional[Connection] = None,
+    ) -> List[BlindedMessage]:
+        if (
+            getattr(self.get_outputs, "__func__", None)
+            is not LedgerCrudSqlite.get_outputs
+        ):
+            return await self.get_outputs(db=db, b_s=exact_bs, conn=conn)
+        if not lower_bs:
+            return []
+        collected: List[BlindedMessage] = []
+        seen_bs: set[str] = set()
+        chunk_size = 32
+        for start in range(0, len(lower_bs), chunk_size):
+            chunk = lower_bs[start : start + chunk_size]
+            range_clauses: List[str] = []
+            lower_placeholders: List[str] = []
+            params: Dict[str, Any] = {}
+            r_idx = 0
+            for c_idx, low_b in enumerate(chunk):
+                lower_placeholders.append(f":low_{c_idx}")
+                params[f"low_{c_idx}"] = low_b
+                max_alpha = 2 if len(low_b) > 66 else 3
+                for lo, hi in _hex_prefix_ranges(low_b, max_alpha=max_alpha):
+                    range_clauses.append(f"(b_ >= :lo_{r_idx} AND b_ <= :hi_{r_idx})")
+                    params[f"lo_{r_idx}"] = lo
+                    params[f"hi_{r_idx}"] = hi
+                    r_idx += 1
+            rows = await (conn or db).fetchall(
+                f"""
+                SELECT * from {db.table_with_schema("promises")}
+                WHERE ({" OR ".join(range_clauses)})
+                    AND LOWER(b_) IN ({", ".join(lower_placeholders)})
+                """,
+                params,
+            )
+            for row in rows:
+                msg = BlindedMessage.from_row(row)
+                if msg.B_ not in seen_bs:
+                    seen_bs.add(msg.B_)
+                    collected.append(msg)
+        return collected
 
     async def invalidate_proof(
         self,
@@ -1145,13 +1289,18 @@ class LedgerCrudSqlite(LedgerCrud):
                 db=db, keyset=keyset, amount=amount, conn=conn
             )
             return False
-        return await self._store_keyset_accounting(
+        if not amount:
+            return False
+        inserted = await self._store_keyset_accounting(
             db=db,
             keyset=keyset,
             balance_delta=amount,
             event_id=event_id,
             conn=conn,
         )
+        if not inserted:
+            raise TransactionError(f"keyset {keyset.id} not found")
+        return True
 
     async def has_keyset_accounting_event(
         self,
