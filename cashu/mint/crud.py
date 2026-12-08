@@ -232,6 +232,22 @@ class LedgerCrud(ABC):
         conn: Optional[Connection] = None,
     ) -> None: ...
 
+    async def update_melt_blinded_message_signature(
+        self,
+        *,
+        db: Database,
+        melt_id: str,
+        amount: int,
+        raw_b: str,
+        normalized_b: str,
+        c_: str,
+        conn: Optional[Connection] = None,
+    ) -> None:
+        """Sign the promise row owned by melt_id, preserving custom CRUD compatibility."""
+        await self.update_blinded_message_signature(
+            db=db, amount=amount, b_=raw_b, c_=c_, conn=conn
+        )
+
     async def get_mint_quote_outputs(
         self,
         *,
@@ -541,6 +557,66 @@ class LedgerCrudSqlite(LedgerCrud):
             """,
             {
                 "b_": b_,
+                "amount": amount,
+                "c_": c_,
+                "signed_at": db.to_timestamp(db.timestamp_now_str()),
+            },
+        )
+
+    async def update_melt_blinded_message_signature(
+        self,
+        *,
+        db: Database,
+        melt_id: str,
+        amount: int,
+        raw_b: str,
+        normalized_b: str,
+        c_: str,
+        conn: Optional[Connection] = None,
+    ) -> None:
+        if (
+            getattr(self.update_blinded_message_signature, "__func__", None)
+            is not LedgerCrudSqlite.update_blinded_message_signature
+        ):
+            await self.update_blinded_message_signature(
+                db=db, amount=amount, b_=raw_b, c_=c_, conn=conn
+            )
+            return
+        candidates = list(dict.fromkeys((raw_b, normalized_b)))
+        placeholders = ",".join(f":b_{i}" for i in range(len(candidates)))
+        params: Dict[str, Any] = {"melt_id": melt_id}
+        params.update({f"b_{i}": key for i, key in enumerate(candidates)})
+        existing = await (conn or db).fetchone(
+            f"""
+            SELECT b_ from {db.table_with_schema("promises")}
+            WHERE b_ IN ({placeholders}) AND melt_quote = :melt_id
+            """,
+            params,
+        )
+        if existing is None:
+            raise ValueError("blinded message does not exist")
+        owned_b = str(existing["b_"])
+        target_b = normalized_b
+        if owned_b != normalized_b:
+            conflict = await (conn or db).fetchone(
+                f"""
+                SELECT 1 from {db.table_with_schema("promises")}
+                WHERE b_ = :b_
+                """,
+                {"b_": normalized_b},
+            )
+            if conflict is not None:
+                target_b = owned_b
+        await (conn or db).execute(
+            f"""
+            UPDATE {db.table_with_schema("promises")}
+            SET amount = :amount, b_ = :target_b, c_ = :c_, signed_at = :signed_at
+            WHERE b_ = :owned_b AND melt_quote = :melt_id
+            """,
+            {
+                "owned_b": owned_b,
+                "target_b": target_b,
+                "melt_id": melt_id,
                 "amount": amount,
                 "c_": c_,
                 "signed_at": db.to_timestamp(db.timestamp_now_str()),

@@ -269,7 +269,9 @@ class LedgerVerification(
             return []
         b_s = list(
             dict.fromkeys(
-                self._normalize_blinded_message_b(output.B_) for output in outputs
+                key
+                for output in outputs
+                for key in self._lookup_blinded_message_keys(output.B_)
             )
         )
         async with self.db.get_connection(conn) as conn:
@@ -339,6 +341,11 @@ class LedgerVerification(
             return PublicKey(bytes.fromhex(b_)).format().hex()
         except ValueError as exc:
             raise TransactionError("invalid blinded message.") from exc
+
+    def _lookup_blinded_message_keys(self, b_: str) -> List[str]:
+        """Return indexed candidate keys covering canonical and legacy pre-upgrade spellings."""
+        canonical = self._normalize_blinded_message_b(b_)
+        return list(dict.fromkeys((b_, canonical, canonical.upper())))
 
     def _verify_no_duplicate_outputs(self, outputs: List[BlindedMessage]) -> bool:
         B_s = [self._normalize_blinded_message_b(od.B_) for od in outputs]
