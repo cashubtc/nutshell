@@ -7,10 +7,11 @@ from typing import List, Optional, Tuple
 import pytest
 import pytest_asyncio
 from pydantic import ValidationError
+from sqlalchemy.ext.asyncio import AsyncConnection, AsyncTransaction
 from sqlalchemy.pool import AsyncAdaptedQueuePool, NullPool
 
 from cashu.core import db
-from cashu.core.db import Connection, LockOptions
+from cashu.core.db import Connection, Database, LockOptions
 from cashu.core.migrations import backup_database
 from cashu.core.models import PostMeltQuoteRequest
 from cashu.core.settings import EnvSettings, settings
@@ -1247,3 +1248,43 @@ async def test_postgres_database_applies_pool_settings(monkeypatch, cashu_dir):
         assert isinstance(unpooled.engine.pool, NullPool)
     finally:
         await unpooled.engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_database_uses_core_async_connection(ledger: Ledger):
+    assert not hasattr(ledger.db, "async_session")
+    async with ledger.db.connect() as conn:
+        assert isinstance(conn.conn, AsyncConnection)
+        assert isinstance(conn.txn, AsyncTransaction)
+        row = await conn.fetchone("SELECT 1 AS value")
+        assert row is not None
+        assert row["value"] == 1
+
+
+@pytest.mark.asyncio
+async def test_core_connection_commits_and_rolls_back(tmp_path):
+    database = Database("core_txn", str(tmp_path))
+    try:
+        await database.execute("CREATE TABLE items (id INTEGER PRIMARY KEY, val INT)")
+        async with database.connect() as conn:
+            await conn.execute("INSERT INTO items VALUES (1, 10)")
+
+        with pytest.raises(RuntimeError, match="abort"):
+            async with database.connect() as conn:
+                await conn.execute("UPDATE items SET val = 99 WHERE id = 1")
+                raise RuntimeError("abort")
+
+        row = await database.fetchone("SELECT val FROM items WHERE id = 1")
+        assert row is not None
+        assert row["val"] == 10
+
+        # Explicit rollback inside the context manager must exit cleanly.
+        async with database.connect() as conn:
+            await conn.execute("UPDATE items SET val = 55 WHERE id = 1")
+            await conn.txn.rollback()
+
+        row = await database.fetchone("SELECT val FROM items WHERE id = 1")
+        assert row is not None
+        assert row["val"] == 10
+    finally:
+        await database.engine.dispose()
