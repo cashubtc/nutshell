@@ -20,6 +20,7 @@ from cashu.wallet import migrations
 from cashu.wallet.wallet import Wallet
 from cashu.wallet.wallet import Wallet as Wallet1
 from cashu.wallet.wallet import Wallet as Wallet2
+from tests.compatibility import mint_older_than
 from tests.conftest import SERVER_ENDPOINT
 from tests.helpers import pay_if_regtest
 
@@ -349,7 +350,14 @@ async def test_p2pk_multisig_11_of_11(wallet1: Wallet):
         ]
         proof.witness = P2PKWitness(signatures=signatures).model_dump_json()
         assert len(proof.witness) > 1024
-    await wallet1.redeem(send_proofs)
+    # Released mints through 0.22.1 predate the higher default in #1288.
+    if mint_older_than("0.22.2"):
+        await assert_err(
+            wallet1.redeem(send_proofs),
+            "Mint Error: input witness data too long. max: 1024",
+        )
+    else:
+        await wallet1.redeem(send_proofs)
 
 
 @pytest.mark.asyncio
