@@ -64,7 +64,7 @@ class SparkL2Wallet(LightningBackend):
         self.assert_unit_supported(unit)
         self.unit = unit
         self.sdk: Optional[breez_sdk_spark.BreezSdk] = None
-        self.prefer_spark_over_lightning = False
+        self.prefer_spark_over_lightning = settings.mint_spark_prefer_spark
         self.payment_queue: asyncio.Queue[str] = asyncio.Queue()
         self.listener: Optional[_SdkEventListener] = None
 
@@ -102,7 +102,8 @@ class SparkL2Wallet(LightningBackend):
         config = breez_sdk_spark.default_config(network)
         if settings.mint_spark_api_key:
             config.api_key = settings.mint_spark_api_key
-        self.prefer_spark_over_lightning = config.prefer_spark_over_lightning
+        config.prefer_spark_over_lightning = settings.mint_spark_prefer_spark
+        self.prefer_spark_over_lightning = settings.mint_spark_prefer_spark
 
         # Use a safe storage directory specific to this mint
         storage_dir = os.path.join(settings.cashu_dir, "sparkl2_data")
