@@ -217,6 +217,15 @@ class LedgerVerification(
         if not self._verify_no_duplicate_outputs(outputs):
             raise TransactionDuplicateOutputsError()
         # verify that outputs have not been stored or signed before
+        await self._verify_outputs_not_stored(outputs, conn)
+
+        logger.trace(f"Verified {len(outputs)} outputs.")
+
+    async def _verify_outputs_not_stored(
+        self,
+        outputs: List[BlindedMessage],
+        conn: Optional[Connection] = None,
+    ) -> None:
         stored_before = await self._check_outputs_pending_or_issued_before(
             outputs, conn
         )
@@ -226,8 +235,6 @@ class LedgerVerification(
                 raise OutputsAlreadySignedError()
             else:
                 raise OutputsArePendingError()
-
-        logger.trace(f"Verified {len(outputs)} outputs.")
 
     def _verify_inputs_and_outputs_together(
         self,
@@ -249,20 +256,18 @@ class LedgerVerification(
         outputs: List[BlindedMessage],
         conn: Optional[Connection] = None,
     ) -> List[BlindedMessage]:
-        """Checks whether the provided outputs have previously stored (as blinded messages,
-        or signed as blind signatures) by the mint.
-
-        Args:
-            outputs (List[BlindedMessage]): Outputs to check
-
-        Returns:
-            result (List[BlindedMessage]): List of booleans indicating whether each output was already stored before
-        """
+        """Return the matching reservations and signed outputs for these blinded keys."""
+        if not outputs:
+            return []
+        keys = [
+            b
+            for output in outputs
+            for b in self._lookup_blinded_message_keys(output.B_)
+        ]
         async with self.db.get_connection(conn) as conn:
-            promises = await self.crud.get_outputs(
-                b_s=[output.B_ for output in outputs], db=self.db, conn=conn
+            return await self.crud.get_outputs_for_blinded_keys(
+                exact_bs=keys, db=self.db, conn=conn
             )
-        return promises
 
     def _verify_secret_criteria(self, proof: Proof) -> Literal[True]:
         """Verifies that a secret is present and is not too long (DOS prevention)."""
@@ -319,17 +324,40 @@ class LedgerVerification(
             return False
         return True
 
+    def _blinded_point(self, b_: str) -> PublicKey:
+        if any(ch.isspace() for ch in b_):
+            raise TransactionError("invalid blinded message.")
+        try:
+            return PublicKey(bytes.fromhex(b_))
+        except ValueError as exc:
+            raise TransactionError("invalid blinded message.") from exc
+
+    def _normalize_blinded_message_b(self, b_: str) -> str:
+        """Return the canonical compressed lowercase hex encoding of a blinded point."""
+        return self._blinded_point(b_).format().hex()
+
+    def _lookup_blinded_message_keys(self, b_: str) -> List[str]:
+        """Return indexed candidate keys covering canonical and legacy pre-upgrade spellings."""
+        point = self._blinded_point(b_)
+        compressed = point.format().hex()
+        uncompressed = point.format(compressed=False).hex()
+        return list(
+            dict.fromkeys(
+                (b_, compressed, compressed.upper(), uncompressed, uncompressed.upper())
+            )
+        )
+
     def _verify_no_duplicate_outputs(self, outputs: List[BlindedMessage]) -> bool:
-        B_s = [od.B_ for od in outputs]
-        if len(B_s) != len(list(set(B_s))):
+        B_s = [self._normalize_blinded_message_b(od.B_) for od in outputs]
+        if len(B_s) != len(set(B_s)):
             return False
         return True
 
     def _verify_blinded_message(self, output: BlindedMessage) -> bool:
         """Verifies that a blinded message is a valid curve point."""
         try:
-            PublicKey(bytes.fromhex(output.B_))
-        except ValueError:
+            self._blinded_point(output.B_)
+        except TransactionError:
             return False
         return True
 

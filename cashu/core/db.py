@@ -31,6 +31,10 @@ def mask_db_location(db_location: str) -> str:
     return f"{scheme}{separator}********" if separator else db_location
 
 
+class DatabaseBusyError(Exception):
+    """A transient database lock prevented a transaction from starting."""
+
+
 @dataclass(frozen=True)
 class LockOptions:
     """Describe locks, optionally restricted to a backend with ``only_on``."""

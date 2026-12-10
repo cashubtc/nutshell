@@ -8,6 +8,7 @@ from ..core.base import MeltQuoteState, MintKeyset, MintQuoteState, Proof
 from ..core.crypto.keys import derive_keyset_id, derive_keyset_id_deprecated
 from ..core.db import Connection, Database
 from ..core.settings import settings
+from .accounting import create_keyset_accounting
 
 
 async def m000_create_migrations_table(conn: Connection):
@@ -1400,8 +1401,6 @@ async def m044_add_keyset_accounting_journal(db: Database):
 
     Stop all mint workers before upgrading or downgrading this schema.
     """
-    from .accounting import create_keyset_accounting
-
     await create_keyset_accounting(db)
 
 
@@ -1416,4 +1415,21 @@ async def m045_index_proofs_pending_melt_quote(db: Database):
             "CREATE INDEX IF NOT EXISTS proofs_pending_melt_quote_idx ON"
             f" {db.table_with_schema('proofs_pending')} (melt_quote)"
             " WHERE melt_quote IS NOT NULL"
+        )
+
+
+async def m046_index_promises_blinded_key(db: Database):
+    """Index case-insensitive lookups while preserving existing promise rows."""
+    async with db.connect() as conn:
+        await conn.execute(
+            "CREATE INDEX IF NOT EXISTS promises_lower_b_idx ON "
+            f"{db.table_with_schema('promises')} (LOWER(b_))"
+        )
+
+
+async def m047_mint_quote_issuance_id(db: Database):
+    """Identify the transaction that issued a quote after an ambiguous commit."""
+    async with db.connect() as conn:
+        await conn.execute(
+            f"ALTER TABLE {db.table_with_schema('mint_quotes')} ADD COLUMN issuance_id TEXT"
         )
