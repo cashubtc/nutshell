@@ -1,8 +1,10 @@
+import asyncio
 import uuid
 from datetime import datetime, timezone
 from types import SimpleNamespace
 
 import pytest
+from sqlalchemy.exc import DBAPIError
 
 from cashu.core.base import (
     BlindedMessage,
@@ -699,3 +701,47 @@ async def test_pending_proofs_melt_quote_lookup_and_idempotent_migration(
         db=ledger.db
     )
     assert {q.quote for q in quotes} == {quote_a.quote, quote_b.quote}
+
+
+@pytest.mark.asyncio
+async def test_promises_index_allows_writes_and_recovers_after_interruption(
+    ledger: Ledger,
+):
+    db = ledger.db
+    if db.type != POSTGRES:
+        pytest.skip("Concurrent index builds require PostgreSQL")
+    await db.execute("DROP INDEX promises_lower_b_idx")
+
+    async def find_waiting_builder():
+        while True:
+            row = await db.fetchone(
+                "SELECT pid FROM pg_stat_progress_create_index "
+                "WHERE relid = 'promises'::regclass AND phase = 'waiting for writers before build'"
+            )
+            if row:
+                return row["pid"]
+            await asyncio.sleep(0.02)
+
+    migrate = mint_migrations.m046_index_promises_blinded_key
+    async with db.connect() as writer:
+        await writer.execute("LOCK TABLE promises IN ROW EXCLUSIVE MODE")
+        build = asyncio.create_task(migrate(db))
+        try:
+            pid = await asyncio.wait_for(find_waiting_builder(), timeout=10)
+            async with db.connect() as second_writer:
+                await second_writer.execute("SET LOCAL lock_timeout = '1s'")
+                await second_writer.execute(
+                    "UPDATE promises SET amount = amount WHERE FALSE"
+                )
+            await writer.execute("SELECT pg_cancel_backend(:pid)", {"pid": pid})
+            with pytest.raises(DBAPIError) as error:
+                await build
+            assert error.value.orig.sqlstate == "57014"
+        finally:
+            build.cancel()
+            await asyncio.gather(build, return_exceptions=True)
+
+    validity = "SELECT indisvalid FROM pg_index WHERE indexrelid = 'promises_lower_b_idx'::regclass"
+    assert not (await db.fetchone(validity))["indisvalid"]
+    await asyncio.gather(migrate(db), migrate(db))
+    assert (await db.fetchone(validity))["indisvalid"]

@@ -7,9 +7,11 @@ from cashu.core.errors import (
     InvoiceAlreadyPaidError,
     MintingDisabledError,
     OutputsAlreadySignedError,
+    OutputsArePendingError,
     ProofsAlreadySpentError,
     QuoteExpiredError,
     QuotePendingError,
+    TransactionDuplicateOutputsError,
     TransactionError,
 )
 from cashu.core.helpers import sum_proofs
@@ -693,6 +695,107 @@ async def test_melt_preserves_change_signatures_order_integration(
     expected_amounts = [4, 2, 1]
     for i, proof in enumerate(change_proofs):
         assert proof.amount == expected_amounts[i]
+
+
+@pytest.mark.asyncio
+@pytest.mark.skipif(is_regtest, reason="only works with FakeWallet")
+async def test_mint_output_key_consistency(ledger: Ledger):
+    quote = await ledger.mint_quote(PostMintQuoteRequest(amount=8, unit="sat"))
+    assert (await ledger.get_mint_quote(quote.quote)).state == MintQuoteState.paid
+    output = _output(ledger, 8, "output-key-consistency")
+    upper = output.model_copy(update={"B_": output.B_.upper()})
+
+    promises = await ledger.mint(outputs=[upper], quote_id=quote.quote)
+    assert len(promises) == 1
+    stored = await ledger.db.fetchone(
+        "SELECT b_ FROM promises WHERE mint_quote = :quote", {"quote": quote.quote}
+    )
+    assert stored is not None and stored["b_"] == output.B_
+
+    _, restored_lower = await ledger.restore([output])
+    _, restored_upper = await ledger.restore([upper])
+    assert [s.C_ for s in restored_lower] == [promises[0].C_]
+    assert [s.C_ for s in restored_upper] == [promises[0].C_]
+
+    duplicate_quote = await ledger.mint_quote(
+        PostMintQuoteRequest(amount=16, unit="sat")
+    )
+    duplicate = _output(ledger, 8, "output-key-duplicate")
+    with pytest.raises(TransactionDuplicateOutputsError):
+        await ledger.mint(
+            outputs=[
+                duplicate,
+                duplicate.model_copy(update={"B_": duplicate.B_.upper()}),
+            ],
+            quote_id=duplicate_quote.quote,
+        )
+
+    legacy = _output(ledger, 8, "output-key-legacy")
+    legacy_mixed = "".join(
+        ch.upper() if index % 2 else ch for index, ch in enumerate(legacy.B_)
+    )
+    await ledger.crud.store_blinded_message(
+        db=ledger.db, amount=8, b_=legacy_mixed, id=legacy.id
+    )
+    legacy_quote = await ledger.mint_quote(PostMintQuoteRequest(amount=8, unit="sat"))
+    with pytest.raises(OutputsArePendingError):
+        await ledger.mint(outputs=[legacy], quote_id=legacy_quote.quote)
+
+
+@pytest.mark.asyncio
+@pytest.mark.skipif(is_regtest, reason="only works with FakeWallet")
+async def test_melt_output_key_consistency(ledger: Ledger):
+    await ledger.crud.bump_keyset_balance(
+        db=ledger.db, keyset=ledger.keyset, amount=128
+    )
+    quote = await ledger.melt_quote(
+        PostMeltQuoteRequest(request=get_fake_invoice(64), unit="sat")
+    )
+    output = _output(ledger, 0, "melt-output-key-consistency")
+    upper = output.model_copy(update={"B_": output.B_.upper()})
+    proof = _unissued_proof(ledger, 128, "melt-output-key-input")
+
+    response = await ledger.melt(proofs=[proof], quote=quote.quote, outputs=[upper])
+    assert response.state == MeltQuoteState.paid.value
+    assert response.change
+    assert (await ledger.get_melt_quote(quote.quote)).state == MeltQuoteState.paid
+    states = await ledger.db_read.get_proofs_states([proof.Y])
+    assert states[0].spent and not states[0].pending
+    _, restored = await ledger.restore([output])
+    assert [s.C_ for s in restored] == [response.change[0].C_]
+
+
+@pytest.mark.asyncio
+@pytest.mark.skipif(is_regtest, reason="only works with FakeWallet")
+async def test_melt_change_output_key_compatibility(ledger: Ledger):
+    mint_quote = await ledger.mint_quote(PostMintQuoteRequest(amount=8, unit="sat"))
+    melt_quote = await ledger.melt_quote(
+        PostMeltQuoteRequest(request=mint_quote.request, unit="sat")
+    )
+    output = _output(ledger, 1, "melt-output-key-legacy")
+    upper = output.model_copy(update={"B_": output.B_.upper()})
+    await ledger.crud.store_blinded_message(
+        db=ledger.db,
+        amount=1,
+        b_=upper.B_,
+        id=upper.id,
+        melt_id=melt_quote.quote,
+    )
+    stored_outputs = await ledger.crud.get_blinded_messages_melt_id(
+        db=ledger.db, melt_id=melt_quote.quote, signed=False
+    )
+
+    change = await ledger._generate_change_promises(
+        fee_provided=8,
+        fee_paid=0,
+        outputs=stored_outputs,
+        melt_id=melt_quote.quote,
+    )
+    assert len(change) == 1
+    _, restored_lower = await ledger.restore([output])
+    _, restored_upper = await ledger.restore([upper])
+    assert [s.C_ for s in restored_lower] == [change[0].C_]
+    assert [s.C_ for s in restored_upper] == [change[0].C_]
 
 
 @pytest.mark.parametrize(

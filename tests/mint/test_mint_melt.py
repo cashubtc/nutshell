@@ -117,6 +117,37 @@ async def create_pending_melts(
 
 
 @pytest.mark.asyncio
+async def test_finalize_paid_melt_preserves_previously_reserved_change(ledger: Ledger):
+    from cashu.core.crypto.b_dhke import step1_alice
+
+    proof, quote = await create_pending_melts(ledger)
+    point, _ = step1_alice("reserved-change")
+    stored_keys = [point.format().hex().upper(), point.format(compressed=False).hex()]
+    for position, key in enumerate(stored_keys):
+        await ledger.crud.store_blinded_message(
+            db=ledger.db,
+            id=ledger.keyset.id,
+            amount=0,
+            b_=key,
+            melt_id=quote.quote,
+            order_index=position,
+        )
+
+    # The fixture has 23 sats in reserve. A fee of 3 leaves two change amounts.
+    settled = await ledger._finalize_melt_paid(quote.quote, fee_paid=3)
+    assert settled.paid
+    assert (await ledger.db_read.get_proofs_states([proof.Y]))[0].spent
+    assert settled.change and [p.amount for p in settled.change] == [16, 4]
+    signed = await ledger.crud.get_blinded_messages_melt_id(
+        db=ledger.db, melt_id=quote.quote, signed=True
+    )
+    assert [row.B_ for row in signed] == stored_keys
+    assert [row.C_ for row in signed] == [p.C_ for p in settled.change]
+    retry = await ledger._finalize_melt_paid(quote.quote)
+    assert retry.change == settled.change
+
+
+@pytest.mark.asyncio
 async def test_finalize_paid_melt_waits_for_busy_proof(ledger: Ledger, monkeypatch):
     if ledger.db.type != POSTGRES:
         pytest.skip("Requires PostgreSQL advisory locks")
