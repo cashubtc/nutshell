@@ -8,6 +8,7 @@ from ..core.base import MeltQuoteState, MintKeyset, MintQuoteState, Proof
 from ..core.crypto.keys import derive_keyset_id, derive_keyset_id_deprecated
 from ..core.db import Connection, Database
 from ..core.settings import settings
+from .accounting import create_keyset_accounting
 
 
 async def m000_create_migrations_table(conn: Connection):
@@ -1400,8 +1401,6 @@ async def m044_add_keyset_accounting_journal(db: Database):
 
     Stop all mint workers before upgrading or downgrading this schema.
     """
-    from .accounting import create_keyset_accounting
-
     await create_keyset_accounting(db)
 
 

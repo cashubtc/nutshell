@@ -15,6 +15,7 @@ from ..core.errors import CashuError
 from ..core.logging import configure_logger
 from ..core.settings import settings
 from .auth.router import auth_router
+from .middleware import add_middlewares, request_validation_exception_handler
 from .proxy import ForwardedClientMiddleware
 from .router import redis, router
 from .startup import (
@@ -30,8 +31,6 @@ if settings.debug_profiling:
 
 if settings.mint_rate_limit:
     pass
-
-from .middleware import add_middlewares, request_validation_exception_handler
 
 
 @asynccontextmanager

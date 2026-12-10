@@ -1,4 +1,5 @@
 from ...core.db import Connection, Database
+from .. import migrations as mint_migrations
 from ..accounting import create_keyset_accounting
 
 
@@ -210,6 +211,4 @@ async def m007_add_keyset_accounting_journal(db: Database):
 
 
 async def m008_index_promises_blinded_key(db: Database):
-    from ..migrations import m046_index_promises_blinded_key
-
-    await m046_index_promises_blinded_key(db)
+    await mint_migrations.m046_index_promises_blinded_key(db)

@@ -1,8 +1,11 @@
 import asyncio
+from contextlib import asynccontextmanager
 from unittest.mock import AsyncMock
 
+import anyio
 import pytest
 import pytest_asyncio
+from sqlalchemy.exc import DBAPIError, IntegrityError
 
 from cashu.core.base import (
     BlindedMessage,
@@ -12,20 +15,26 @@ from cashu.core.base import (
     Unit,
 )
 from cashu.core.crypto.b_dhke import hash_to_curve, step1_alice
+from cashu.core.crypto.secp import PublicKey
+from cashu.core.db import POSTGRES, SQLITE, Connection, DatabaseBusyError
 from cashu.core.errors import (
     InvoiceAlreadyPaidError,
     MintingDisabledError,
     OutputsAlreadySignedError,
+    OutputsArePendingError,
     ProofsAlreadySpentError,
     QuoteAlreadyIssuedError,
     QuoteExpiredError,
     QuotePendingError,
+    TransactionDuplicateOutputsError,
     TransactionError,
 )
 from cashu.core.helpers import sum_proofs
 from cashu.core.models import PostMeltQuoteRequest, PostMintQuoteRequest
 from cashu.core.nuts import nut20
 from cashu.core.settings import settings
+from cashu.lightning.base import PaymentResult, PaymentStatusResult
+from cashu.mint.crud import LedgerCrud
 from cashu.mint.ledger import Ledger
 from cashu.wallet.wallet import Wallet
 from cashu.wallet.wallet import Wallet as Wallet1
@@ -668,8 +677,6 @@ async def test_melt_preserves_change_signatures_order_integration(
     outputs, rs = wallet1._construct_outputs(output_amounts, secrets, rs)
 
     # We force pending state by tricking fakewallet
-    from cashu.lightning.base import PaymentResult, PaymentStatusResult
-
     settings.fakewallet_pay_invoice_state = PaymentResult.PENDING.name
     settings.fakewallet_payment_state = PaymentStatusResult.PENDING.name
     settings.fakewallet_payment_state_exception = False
@@ -754,8 +761,6 @@ async def test_mint_pending_quote_raises_quote_pending(wallet1: Wallet, ledger: 
 @pytest.mark.skipif(is_regtest, reason="only works with FakeWallet")
 async def test_mint_finalization_failure_rolls_back(ledger: Ledger, monkeypatch):
     """A failure or cancellation during mint finalization rolls back outputs and accounting."""
-    import asyncio
-
     quote = await ledger.mint_quote(PostMintQuoteRequest(amount=8, unit="sat"))
     assert (await ledger.get_mint_quote(quote.quote)).state == MintQuoteState.paid
     outputs, _ = make_outputs(ledger, 8, Unit.sat)
@@ -827,8 +832,6 @@ async def test_mint_lost_commit_ack_recovers_issued_result(
     ledger: Ledger, monkeypatch, commit_error
 ):
     """If the issuance commit succeeds before a connection error, mint returns the committed signatures."""
-    from contextlib import asynccontextmanager
-
     quote = await ledger.mint_quote(PostMintQuoteRequest(amount=8, unit="sat"))
     assert (await ledger.get_mint_quote(quote.quote)).state == MintQuoteState.paid
     outputs, _ = make_outputs(ledger, 8, Unit.sat)
@@ -881,8 +884,6 @@ async def test_mint_lost_commit_ack_recovers_issued_result(
 @pytest.mark.skipif(is_regtest, reason="only works with FakeWallet")
 async def test_mint_failed_commit_rolls_back(ledger: Ledger, monkeypatch):
     """If transaction exit fails and rolls back, mint surfaces the error and leaves the quote retryable."""
-    from contextlib import asynccontextmanager
-
     quote = await ledger.mint_quote(PostMintQuoteRequest(amount=8, unit="sat"))
     assert (await ledger.get_mint_quote(quote.quote)).state == MintQuoteState.paid
     outputs, _ = make_outputs(ledger, 8, Unit.sat)
@@ -941,9 +942,6 @@ async def test_mint_commit_cancellation_delivers_issued_event(
     ledger: Ledger, monkeypatch
 ):
     """Task cancellation before commit rolls back, while cancellation during commit still delivers ISSUED."""
-    import asyncio
-    from contextlib import asynccontextmanager
-
     quote = await ledger.mint_quote(PostMintQuoteRequest(amount=8, unit="sat"))
     assert (await ledger.get_mint_quote(quote.quote)).state == MintQuoteState.paid
     outputs, _ = make_outputs(ledger, 8, Unit.sat)
@@ -1030,8 +1028,6 @@ async def test_mint_commit_recovery_verifies_quote_output_association(
     ledger: Ledger, monkeypatch
 ):
     """Recovery does not treat another quote's matching outputs as a committed issuance for the failed quote."""
-    from contextlib import asynccontextmanager
-
     q1 = await ledger.mint_quote(PostMintQuoteRequest(amount=8, unit="sat"))
     q2 = await ledger.mint_quote(PostMintQuoteRequest(amount=8, unit="sat"))
     assert (await ledger.get_mint_quote(q1.quote)).state == MintQuoteState.paid
@@ -1080,8 +1076,6 @@ async def test_mint_concurrent_duplicate_outputs_raises_protocol_error(
     ledger: Ledger, monkeypatch
 ):
     """Concurrent multi-output mints sharing blinded outputs in opposite orders store keys deterministically and fail cleanly."""
-    import asyncio
-
     q1 = await ledger.mint_quote(PostMintQuoteRequest(amount=12, unit="sat"))
     q2 = await ledger.mint_quote(PostMintQuoteRequest(amount=12, unit="sat"))
     assert (await ledger.get_mint_quote(q1.quote)).state == MintQuoteState.paid
@@ -1151,11 +1145,6 @@ async def test_mint_normalizes_blinded_message_hex_across_storage_and_signing(
     ledger: Ledger,
 ):
     """Non-canonical uppercase blinded output hex uses the same canonical key for duplicate checks, storage, signing, and restore."""
-    from cashu.core.errors import (
-        OutputsArePendingError,
-        TransactionDuplicateOutputsError,
-    )
-
     pending_out = _output(ledger, 8, "canonical-pending-check")
     await ledger.crud.store_blinded_message(
         db=ledger.db,
@@ -1310,11 +1299,6 @@ async def test_mint_cancellation_handoff_shield_and_error_context(
     ledger: Ledger, monkeypatch
 ):
     """Pending cancellation before commit rolls back without busy-waiting, and commit errors preserve cancellation."""
-    import asyncio
-    from contextlib import asynccontextmanager
-
-    import anyio
-
     quote = await ledger.mint_quote(PostMintQuoteRequest(amount=8, unit="sat"))
     assert (await ledger.get_mint_quote(quote.quote)).state == MintQuoteState.paid
     outputs, _ = make_outputs(ledger, 8, Unit.sat)
@@ -1445,8 +1429,6 @@ async def test_mint_cancellation_handoff_shield_and_error_context(
 @pytest.mark.skipif(is_regtest, reason="only works with FakeWallet")
 async def test_mint_identical_retry_after_rollback(ledger: Ledger, monkeypatch):
     """An identical retry after commit rollback does not make the failed attempt emit a duplicate ISSUED event."""
-    from contextlib import asynccontextmanager
-
     quote = await ledger.mint_quote(PostMintQuoteRequest(amount=8, unit="sat"))
     assert (await ledger.get_mint_quote(quote.quote)).state == MintQuoteState.paid
     outputs, _ = make_outputs(ledger, 8, Unit.sat)
@@ -1487,8 +1469,6 @@ async def test_mint_identical_retry_after_rollback(ledger: Ledger, monkeypatch):
 
 @pytest.mark.asyncio
 async def test_blinded_key_lookup_query_count_and_index(ledger: Ledger, monkeypatch):
-    from cashu.core.db import SQLITE, Connection
-
     outputs = [_output(ledger, 1, f"lookup-{i}") for i in range(100)]
     queries = []
     execute = Connection.execute
@@ -1517,9 +1497,6 @@ async def test_blinded_key_lookup_query_count_and_index(ledger: Ledger, monkeypa
 @pytest.mark.asyncio
 @pytest.mark.parametrize("override", [False, True])
 async def test_uncompressed_legacy_output(ledger: Ledger, monkeypatch, override):
-    from cashu.core.crypto.secp import PublicKey
-    from cashu.core.errors import OutputsArePendingError
-
     output = _output(ledger, 8, "legacy-uncompressed")
     point = PublicKey(bytes.fromhex(output.B_))
     key = point.format(compressed=False).hex()
@@ -1559,8 +1536,6 @@ async def test_uncompressed_legacy_output(ledger: Ledger, monkeypatch, override)
 @pytest.mark.asyncio
 @pytest.mark.skipif(is_regtest, reason="only works with FakeWallet")
 async def test_mint_preserves_output_foreign_key_error(ledger: Ledger, monkeypatch):
-    from sqlalchemy.exc import IntegrityError
-
     quote = await ledger.mint_quote(PostMintQuoteRequest(amount=8, unit="sat"))
     assert (await ledger.get_mint_quote(quote.quote)).paid
     outputs, _ = make_outputs(ledger, 8, Unit.sat)
@@ -1583,10 +1558,6 @@ async def test_mint_output_lock_timeout_translates_to_outputs_pending(
     ledger: Ledger, monkeypatch
 ):
     """A PostgreSQL 55P03 lock timeout while inserting contended outputs translates to OutputsArePendingError."""
-    from sqlalchemy.exc import DBAPIError
-
-    from cashu.core.errors import OutputsArePendingError
-
     class FakeLockTimeoutError(Exception):
         sqlstate = "55P03"
 
@@ -1614,10 +1585,6 @@ async def test_mint_output_lock_timeout_translates_to_outputs_pending(
     assert (await ledger.crud.get_balance(db=ledger.db, keyset=ledger.keyset))[
         0
     ] == balance_before
-
-    from contextlib import asynccontextmanager
-
-    from cashu.core.db import POSTGRES, DatabaseBusyError
 
     original_get_connection = ledger.db.get_connection
     timed_out_once = False
@@ -1651,8 +1618,6 @@ async def test_custom_ledger_crud_subclass_without_recovery_overrides_instantiat
     ledger: Ledger, monkeypatch
 ):
     """A custom LedgerCrud implementing only the preexisting abstract methods remains instantiable and mints normally."""
-    from cashu.mint.crud import LedgerCrud
-
     preexisting_abstract_methods = (
         "bump_keyset_balance",
         "bump_keyset_fees_paid",

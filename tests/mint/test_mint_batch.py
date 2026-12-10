@@ -1,10 +1,15 @@
 import asyncio
 import os
+from contextlib import asynccontextmanager
 
 import pytest
 import pytest_asyncio
+from pydantic import ValidationError
 
+from cashu.core.base import MintQuoteState
+from cashu.core.constants import MAX_QUOTE_ID_LEN
 from cashu.core.crypto.secp import PrivateKey
+from cashu.core.errors import QuoteAlreadyIssuedError
 from cashu.core.models import PostMintBatchRequest, PostMintQuoteCheckRequest
 from cashu.core.nuts import nut20
 from cashu.core.settings import settings
@@ -261,10 +266,6 @@ async def test_ledger_mint_batch_and_normal_mint_race(ledger: Ledger, wallet: Wa
 
 
 def test_mint_batch_and_check_validation():
-    from pydantic import ValidationError
-
-    from cashu.core.constants import MAX_QUOTE_ID_LEN
-
     # 1. Check PostMintBatchRequest with too long quote ID
     long_quote = "a" * (MAX_QUOTE_ID_LEN + 1)
     with pytest.raises(ValidationError) as excinfo:
@@ -303,11 +304,6 @@ async def test_ledger_mint_batch_finalization_failure_rolls_back(
     ledger: Ledger, wallet: Wallet, monkeypatch
 ):
     """A failure or cancellation during batch mint finalization rolls back cleanly."""
-    import asyncio
-
-    from cashu.core.base import MintQuoteState
-    from cashu.core.errors import QuoteAlreadyIssuedError
-
     await wallet.load_mint()
     mint_quote1 = await wallet.request_mint(64)
     mint_quote2 = await wallet.request_mint(32)
@@ -423,10 +419,6 @@ async def test_ledger_mint_batch_failed_commit_does_not_misattribute_other_batch
     ledger: Ledger, wallet: Wallet, monkeypatch
 ):
     """A rolled-back batch commit does not treat overlapping batches as its own committed result."""
-    from contextlib import asynccontextmanager
-
-    from cashu.core.base import MintQuoteState
-
     await wallet.load_mint()
     q1 = await wallet.request_mint(64)
     q2 = await wallet.request_mint(32)
@@ -514,10 +506,6 @@ async def test_ledger_mint_batch_lost_commit_ack_recovers_issued_result(
     ledger: Ledger, wallet: Wallet, monkeypatch
 ):
     """A batch mint whose commit succeeded before a lost acknowledgement recovers its promises after the accounting queue has been flushed."""
-    from contextlib import asynccontextmanager
-
-    from cashu.core.base import MintQuoteState
-
     await wallet.load_mint()
     q1 = await wallet.request_mint(64)
     q2 = await wallet.request_mint(32)
@@ -607,10 +595,6 @@ async def test_ledger_mint_batch_missing_signature_for_locked_quote(
 @pytest.mark.asyncio
 async def test_ledger_mint_batch_invalid_signature(ledger: Ledger, wallet: Wallet):
     """Wrong signature for locked quote should fail."""
-    import os
-
-    from cashu.core.crypto.secp import PrivateKey
-
     await wallet.load_mint()
     mint_quote1 = await wallet.request_mint(64)
     await pay_if_regtest(mint_quote1.request)
