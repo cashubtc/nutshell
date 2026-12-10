@@ -258,11 +258,17 @@ class LedgerVerification(
         Returns:
             result (List[BlindedMessage]): List of booleans indicating whether each output was already stored before
         """
+        if not outputs:
+            return []
+        keys = [
+            b
+            for output in outputs
+            for b in self._lookup_blinded_message_keys(output.B_)
+        ]
         async with self.db.get_connection(conn) as conn:
-            promises = await self.crud.get_outputs(
-                b_s=[output.B_ for output in outputs], db=self.db, conn=conn
+            return await self.crud.get_outputs_for_blinded_keys(
+                candidate_bs=keys, db=self.db, conn=conn
             )
-        return promises
 
     def _verify_secret_criteria(self, proof: Proof) -> Literal[True]:
         """Verifies that a secret is present and is not too long (DOS prevention)."""
@@ -319,17 +325,38 @@ class LedgerVerification(
             return False
         return True
 
+    def _blinded_point(self, b_: str) -> PublicKey:
+        if any(ch.isspace() for ch in b_):
+            raise TransactionError("invalid blinded message.")
+        try:
+            return PublicKey(bytes.fromhex(b_))
+        except ValueError as exc:
+            raise TransactionError("invalid blinded message.") from exc
+
+    def _normalize_blinded_message_b(self, b_: str) -> str:
+        return self._blinded_point(b_).format().hex()
+
+    def _lookup_blinded_message_keys(self, b_: str) -> List[str]:
+        point = self._blinded_point(b_)
+        compressed = point.format().hex()
+        uncompressed = point.format(compressed=False).hex()
+        return list(
+            dict.fromkeys(
+                (b_, compressed, compressed.upper(), uncompressed, uncompressed.upper())
+            )
+        )
+
     def _verify_no_duplicate_outputs(self, outputs: List[BlindedMessage]) -> bool:
-        B_s = [od.B_ for od in outputs]
-        if len(B_s) != len(list(set(B_s))):
+        B_s = [self._normalize_blinded_message_b(od.B_) for od in outputs]
+        if len(B_s) != len(set(B_s)):
             return False
         return True
 
     def _verify_blinded_message(self, output: BlindedMessage) -> bool:
         """Verifies that a blinded message is a valid curve point."""
         try:
-            PublicKey(bytes.fromhex(output.B_))
-        except ValueError:
+            self._blinded_point(output.B_)
+        except TransactionError:
             return False
         return True
 
