@@ -316,11 +316,12 @@ class DbWriteHelper:
         return quotes
 
     async def _mark_mint_quotes_issued(
-        self, quotes: Sequence[MintQuote], conn: Connection
+        self, quotes: Sequence[MintQuote], issuance_id: str, conn: Connection
     ) -> List[MintQuote]:
         """Persist the ISSUED state on locked and validated mint quotes."""
         issued_quotes: List[MintQuote] = []
         for quote in quotes:
+            quote.issuance_id = issuance_id
             self._set_mint_quote_state(quote, MintQuoteState.issued)
             logger.trace(f"crud: setting quote {quote.quote} as ISSUED")
             await self.crud.update_mint_quote(quote=quote, db=self.db, conn=conn)

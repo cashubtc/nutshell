@@ -256,34 +256,18 @@ class LedgerVerification(
         outputs: List[BlindedMessage],
         conn: Optional[Connection] = None,
     ) -> List[BlindedMessage]:
-        """Checks whether the provided outputs have previously stored (as blinded messages,
-        or signed as blind signatures) by the mint.
-
-        Args:
-            outputs (List[BlindedMessage]): Outputs to check
-
-        Returns:
-            result (List[BlindedMessage]): List of booleans indicating whether each output was already stored before
-        """
+        """Return the matching reservations and signed outputs for these blinded keys."""
         if not outputs:
             return []
-        exact_bs: List[str] = []
-        lower_bs: List[str] = []
-        for output in outputs:
-            exact_bs.extend(self._lookup_blinded_message_keys(output.B_))
-            comp_lower, uncomp_lower = self._blinded_point_encodings(output.B_)
-            lower_bs.append(comp_lower)
-            lower_bs.append(uncomp_lower)
-        dedup_exact = list(dict.fromkeys(exact_bs))
-        dedup_lower = list(dict.fromkeys(lower_bs))
+        keys = [
+            b
+            for output in outputs
+            for b in self._lookup_blinded_message_keys(output.B_)
+        ]
         async with self.db.get_connection(conn) as conn:
-            promises = await self.crud.get_outputs_for_blinded_keys(
-                exact_bs=dedup_exact,
-                lower_bs=dedup_lower,
-                db=self.db,
-                conn=conn,
+            return await self.crud.get_outputs_for_blinded_keys(
+                exact_bs=keys, db=self.db, conn=conn
             )
-        return promises
 
     def _verify_secret_criteria(self, proof: Proof) -> Literal[True]:
         """Verifies that a secret is present and is not too long (DOS prevention)."""
@@ -340,24 +324,28 @@ class LedgerVerification(
             return False
         return True
 
-    def _blinded_point_encodings(self, b_: str) -> Tuple[str, str]:
-        """Return canonical lowercase (compressed, uncompressed) hex encodings for a blinded point."""
+    def _blinded_point(self, b_: str) -> PublicKey:
         if any(ch.isspace() for ch in b_):
             raise TransactionError("invalid blinded message.")
         try:
-            point = PublicKey(bytes.fromhex(b_))
+            return PublicKey(bytes.fromhex(b_))
         except ValueError as exc:
             raise TransactionError("invalid blinded message.") from exc
-        return point.format(compressed=True).hex(), point.format(compressed=False).hex()
 
     def _normalize_blinded_message_b(self, b_: str) -> str:
         """Return the canonical compressed lowercase hex encoding of a blinded point."""
-        return self._blinded_point_encodings(b_)[0]
+        return self._blinded_point(b_).format().hex()
 
     def _lookup_blinded_message_keys(self, b_: str) -> List[str]:
         """Return indexed candidate keys covering canonical and legacy pre-upgrade spellings."""
-        canonical = self._normalize_blinded_message_b(b_)
-        return list(dict.fromkeys((b_, canonical, canonical.upper())))
+        point = self._blinded_point(b_)
+        compressed = point.format().hex()
+        uncompressed = point.format(compressed=False).hex()
+        return list(
+            dict.fromkeys(
+                (b_, compressed, compressed.upper(), uncompressed, uncompressed.upper())
+            )
+        )
 
     def _verify_no_duplicate_outputs(self, outputs: List[BlindedMessage]) -> bool:
         B_s = [self._normalize_blinded_message_b(od.B_) for od in outputs]
@@ -368,7 +356,7 @@ class LedgerVerification(
     def _verify_blinded_message(self, output: BlindedMessage) -> bool:
         """Verifies that a blinded message is a valid curve point."""
         try:
-            self._normalize_blinded_message_b(output.B_)
+            self._blinded_point(output.B_)
         except TransactionError:
             return False
         return True

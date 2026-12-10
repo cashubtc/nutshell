@@ -10,6 +10,7 @@ from fastapi.responses import JSONResponse
 from loguru import logger
 from starlette.requests import Request
 
+from ..core.db import DatabaseBusyError
 from ..core.errors import CashuError
 from ..core.logging import configure_logger
 from ..core.settings import settings
@@ -95,6 +96,12 @@ async def catch_exceptions(request: Request, call_next):
         except Exception:
             err_message = e.args[0] if e.args else "Unknown error"
 
+        if isinstance(e, DatabaseBusyError):
+            return JSONResponse(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                content={"detail": err_message, "code": 0},
+                headers=CORS_HEADERS,
+            )
         if isinstance(e, CashuError) or isinstance(e.args[0], CashuError):
             logger.info(f"CashuError: {err_message}")
             code = e.code if isinstance(e, CashuError) else e.args[0].code

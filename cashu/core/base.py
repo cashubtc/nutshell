@@ -427,6 +427,7 @@ class MintQuote(LedgerEvent):
     created_time: Union[int, None] = None
     paid_time: Union[int, None] = None
     issued_time: Union[int, None] = None
+    issuance_id: Optional[str] = Field(default=None, exclude=True)
     last_checked: Union[int, None] = None
     expiry: Optional[int] = None
     mint: Optional[str] = None
@@ -488,6 +489,7 @@ class MintQuote(LedgerEvent):
             created_time=created_time,
             paid_time=paid_time,
             issued_time=issued_time,
+            issuance_id=row["issuance_id"] if "issuance_id" in row.keys() else None,
             last_checked=last_checked,
             pubkey=(row["pubkey"] or None) if "pubkey" in row.keys() else None,
             privkey=row["privkey"] if "privkey" in row.keys() else None,

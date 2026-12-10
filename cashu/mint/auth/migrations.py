@@ -207,3 +207,9 @@ async def m006_keysets_final_expiry_bigint(db: Database):
 async def m007_add_keyset_accounting_journal(db: Database):
     """Use the same accounting journal as the mint ledger."""
     await create_keyset_accounting(db)
+
+
+async def m008_index_promises_blinded_key(db: Database):
+    from ..migrations import m046_index_promises_blinded_key
+
+    await m046_index_promises_blinded_key(db)

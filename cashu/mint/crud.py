@@ -4,6 +4,7 @@ from abc import ABC, abstractmethod
 from typing import Any, Dict, List, Optional, Tuple
 
 from loguru import logger
+from sqlalchemy.engine import RowMapping
 
 from ..core.base import (
     Amount,
@@ -16,6 +17,8 @@ from ..core.base import (
     Proof,
     Unit,
 )
+from ..core.constants import MAX_PUBKEY_LEN
+from ..core.crypto.secp import PublicKey
 from ..core.db import (
     POSTGRES,
     Connection,
@@ -25,24 +28,11 @@ from ..core.db import (
 from ..core.errors import TransactionError
 
 
-def _hex_prefix_ranges(hex_lower: str, max_alpha: int = 3) -> List[Tuple[str, str]]:
-    """Build case-insensitive B-tree index prefix bounds covering all mixed-case variants of hex_lower."""
-    prefixes = [""]
-    alphas = 0
-    pos = 0
-    for ch in hex_lower:
-        if "a" <= ch <= "f":
-            if alphas == max_alpha:
-                break
-            prefixes = [p + ch for p in prefixes] + [p + ch.upper() for p in prefixes]
-            alphas += 1
-        else:
-            prefixes = [p + ch for p in prefixes]
-        pos += 1
-    rem = len(hex_lower) - pos
-    if rem == 0:
-        return [(p, p) for p in prefixes]
-    return [(p + ("0" * rem), p + ("g" * rem)) for p in prefixes]
+def _stored_output(row: RowMapping) -> BlindedMessage:
+    b_ = row["b_"]
+    if len(b_) > MAX_PUBKEY_LEN:
+        b_ = PublicKey(bytes.fromhex(b_)).format().hex()
+    return BlindedMessage(id=row["id"], amount=row["amount"], B_=b_, C_=row["c_"])
 
 
 def _proof_from_row(row: Any) -> Proof:
@@ -187,29 +177,6 @@ class LedgerCrud(ABC):
         """Aggregate queued accounting; synchronous CRUD implementations need no work."""
         return 0
 
-    async def bump_keyset_balance_for_attempt(
-        self,
-        *,
-        db: Database,
-        keyset: MintKeyset,
-        amount: int,
-        event_id: str,
-        conn: Optional[Connection] = None,
-    ) -> bool:
-        """Record a balance delta; return True only when event_id is persisted as an attempt witness."""
-        await self.bump_keyset_balance(db=db, keyset=keyset, amount=amount, conn=conn)
-        return False
-
-    async def has_keyset_accounting_event(
-        self,
-        *,
-        db: Database,
-        event_id: str,
-        conn: Optional[Connection] = None,
-    ) -> bool:
-        """Return True when the persisted accounting journal contains event_id."""
-        return False
-
     @abstractmethod
     async def get_balance(
         self,
@@ -270,17 +237,6 @@ class LedgerCrud(ABC):
             db=db, amount=amount, b_=raw_b, c_=c_, conn=conn
         )
 
-    async def get_mint_quote_outputs(
-        self,
-        *,
-        db: Database,
-        mint_id: str,
-        b_s: List[str],
-        conn: Optional[Connection] = None,
-    ) -> Optional[List[Tuple[int, BlindedMessage]]]:
-        """Return (order_index, output) rows owned by mint_id for indexed b_s keys, or None if unsupported."""
-        return None
-
     @abstractmethod
     async def get_blinded_messages_melt_id(
         self,
@@ -314,7 +270,6 @@ class LedgerCrud(ABC):
         *,
         db: Database,
         candidate_bs: List[str],
-        lower_bs: List[str],
         conn: Optional[Connection] = None,
     ) -> Optional[BlindedSignature]:
         """Look up a signed promise across canonical and legacy mixed-case encodings."""
@@ -338,7 +293,6 @@ class LedgerCrud(ABC):
         *,
         db: Database,
         exact_bs: List[str],
-        lower_bs: List[str],
         conn: Optional[Connection] = None,
     ) -> List[BlindedMessage]:
         """Look up stored outputs across canonical and legacy mixed-case encodings."""
@@ -495,34 +449,6 @@ class LedgerCrudSqlite(LedgerCrud):
                 "order_index": order_index,
             },
         )
-
-    async def get_mint_quote_outputs(
-        self,
-        *,
-        db: Database,
-        mint_id: str,
-        b_s: List[str],
-        conn: Optional[Connection] = None,
-    ) -> Optional[List[Tuple[int, BlindedMessage]]]:
-        if not b_s:
-            return []
-        placeholders = ",".join(f":b_{i}" for i in range(len(b_s)))
-        params: Dict[str, Any] = {"mint_id": mint_id}
-        params.update({f"b_{i}": b_ for i, b_ in enumerate(b_s)})
-        rows = await (conn or db).fetchall(
-            f"""
-            SELECT * from {db.table_with_schema("promises")}
-            WHERE b_ IN ({placeholders}) AND mint_quote = :mint_id
-            """,
-            params,
-        )
-        if not rows:
-            return []
-        result = [
-            (int(r["order_index"] or 0), BlindedMessage.from_row(r)) for r in rows
-        ]
-        result.sort(key=lambda item: (item[0], item[1].B_))
-        return result
 
     async def get_blinded_messages_melt_id(
         self,
@@ -697,43 +623,38 @@ class LedgerCrudSqlite(LedgerCrud):
         *,
         db: Database,
         candidate_bs: List[str],
-        lower_bs: List[str],
         conn: Optional[Connection] = None,
     ) -> Optional[BlindedSignature]:
-        for b_key in candidate_bs:
-            sig = await self.get_blind_signature(db=db, b_=b_key, conn=conn)
-            if sig is not None:
-                return sig
         if (
-            not lower_bs
+            len(candidate_bs) < 2
             or getattr(self.get_blind_signature, "__func__", None)
             is not LedgerCrudSqlite.get_blind_signature
         ):
-            return None
-        range_clauses: List[str] = []
-        lower_placeholders: List[str] = []
-        params: Dict[str, Any] = {}
-        r_idx = 0
-        for c_idx, low_b in enumerate(lower_bs):
-            lower_placeholders.append(f":low_{c_idx}")
-            params[f"low_{c_idx}"] = low_b
-            max_alpha = 2 if len(low_b) > 66 else 3
-            for lo, hi in _hex_prefix_ranges(low_b, max_alpha=max_alpha):
-                range_clauses.append(f"(b_ >= :lo_{r_idx} AND b_ <= :hi_{r_idx})")
-                params[f"lo_{r_idx}"] = lo
-                params[f"hi_{r_idx}"] = hi
-                r_idx += 1
-        row = await (conn or db).fetchone(
-            f"""
-            SELECT * from {db.table_with_schema("promises")}
-            WHERE ({" OR ".join(range_clauses)})
-                AND LOWER(b_) IN ({", ".join(lower_placeholders)})
-                AND c_ IS NOT NULL
-            ORDER BY order_index ASC, b_ ASC
-            """,
+            return await super().get_blind_signature_for_point(
+                db=db, candidate_bs=candidate_bs, conn=conn
+            )
+
+        keys = dict.fromkeys(b.lower() for b in candidate_bs)
+        params = {f"b_{i}": b for i, b in enumerate(keys)}
+        placeholders = ", ".join(f":{name}" for name in params)
+        rows = await (conn or db).fetchall(
+            f"""SELECT id, amount, b_, c_, order_index FROM {db.table_with_schema("promises")}
+                WHERE LOWER(b_) IN ({placeholders}) AND c_ IS NOT NULL""",
             params,
         )
-        return BlindedSignature.from_row(row) if row else None  # type: ignore
+        if not rows:
+            return None
+        # Preserve the requested spelling's precedence when legacy aliases coexist.
+        priority = {b: i for i, b in enumerate(candidate_bs)}
+        row = min(
+            rows,
+            key=lambda r: (
+                priority.get(r["b_"], len(priority)),
+                r["order_index"] or 0,
+                r["b_"],
+            ),
+        )
+        return BlindedSignature.from_row(row)
 
     async def get_outputs(
         self,
@@ -749,15 +670,13 @@ class LedgerCrudSqlite(LedgerCrud):
             """,
             {f"b_{i}": b_s[i] for i in range(len(b_s))},
         )
-        # could be unsigned (BlindedMessage) or signed (BlindedSignature), but BlindedMessage is a subclass of BlindedSignature
-        return [BlindedMessage.from_row(r) for r in rows] if rows else []  # type: ignore
+        return [_stored_output(row) for row in rows]
 
     async def get_outputs_for_blinded_keys(
         self,
         *,
         db: Database,
         exact_bs: List[str],
-        lower_bs: List[str],
         conn: Optional[Connection] = None,
     ) -> List[BlindedMessage]:
         if (
@@ -765,40 +684,19 @@ class LedgerCrudSqlite(LedgerCrud):
             is not LedgerCrudSqlite.get_outputs
         ):
             return await self.get_outputs(db=db, b_s=exact_bs, conn=conn)
-        if not lower_bs:
-            return []
-        collected: List[BlindedMessage] = []
-        seen_bs: set[str] = set()
-        chunk_size = 32
-        for start in range(0, len(lower_bs), chunk_size):
-            chunk = lower_bs[start : start + chunk_size]
-            range_clauses: List[str] = []
-            lower_placeholders: List[str] = []
-            params: Dict[str, Any] = {}
-            r_idx = 0
-            for c_idx, low_b in enumerate(chunk):
-                lower_placeholders.append(f":low_{c_idx}")
-                params[f"low_{c_idx}"] = low_b
-                max_alpha = 2 if len(low_b) > 66 else 3
-                for lo, hi in _hex_prefix_ranges(low_b, max_alpha=max_alpha):
-                    range_clauses.append(f"(b_ >= :lo_{r_idx} AND b_ <= :hi_{r_idx})")
-                    params[f"lo_{r_idx}"] = lo
-                    params[f"hi_{r_idx}"] = hi
-                    r_idx += 1
+        keys = list(dict.fromkeys(b.lower() for b in exact_bs))
+        outputs: List[BlindedMessage] = []
+        # Stay below SQLite's variable limit even for large batches.
+        for start in range(0, len(keys), 500):
+            params = {f"b_{i}": b for i, b in enumerate(keys[start : start + 500])}
+            placeholders = ", ".join(f":{name}" for name in params)
             rows = await (conn or db).fetchall(
-                f"""
-                SELECT * from {db.table_with_schema("promises")}
-                WHERE ({" OR ".join(range_clauses)})
-                    AND LOWER(b_) IN ({", ".join(lower_placeholders)})
-                """,
+                f"""SELECT id, amount, b_, c_ FROM {db.table_with_schema("promises")}
+                    WHERE LOWER(b_) IN ({placeholders})""",
                 params,
             )
-            for row in rows:
-                msg = BlindedMessage.from_row(row)
-                if msg.B_ not in seen_bs:
-                    seen_bs.add(msg.B_)
-                    collected.append(msg)
-        return collected
+            outputs.extend(_stored_output(row) for row in rows)
+        return outputs
 
     async def invalidate_proof(
         self,
@@ -924,8 +822,8 @@ class LedgerCrudSqlite(LedgerCrud):
         await (conn or db).execute(
             f"""
             INSERT INTO {db.table_with_schema("mint_quotes")}
-            (quote, method, request, checking_id, unit, amount, state, created_time, paid_time, issued_time, last_checked, pubkey, amount_paid, amount_issued, updated_at)
-            VALUES (:quote, :method, :request, :checking_id, :unit, :amount, :state, :created_time, :paid_time, :issued_time, :last_checked, :pubkey, :amount_paid, :amount_issued, :updated_at)
+            (quote, method, request, checking_id, unit, amount, state, created_time, paid_time, issued_time, issuance_id, last_checked, pubkey, amount_paid, amount_issued, updated_at)
+            VALUES (:quote, :method, :request, :checking_id, :unit, :amount, :state, :created_time, :paid_time, :issued_time, :issuance_id, :last_checked, :pubkey, :amount_paid, :amount_issued, :updated_at)
             """,
             {
                 "quote": quote.quote,
@@ -943,6 +841,7 @@ class LedgerCrudSqlite(LedgerCrud):
                 )
                 if quote.paid_time
                 else None,
+                "issuance_id": quote.issuance_id,
                 "issued_time": db.to_timestamp(
                     db.timestamp_from_seconds(quote.issued_time) or ""
                 )
@@ -1022,7 +921,7 @@ class LedgerCrudSqlite(LedgerCrud):
         conn: Optional[Connection] = None,
     ) -> None:
         await (conn or db).execute(
-            f"UPDATE {db.table_with_schema('mint_quotes')} SET state = :state, paid_time = :paid_time, issued_time = :issued_time, last_checked = :last_checked, amount_paid = :amount_paid, amount_issued = :amount_issued, updated_at = :updated_at WHERE quote = :quote",
+            f"UPDATE {db.table_with_schema('mint_quotes')} SET state = :state, paid_time = :paid_time, issued_time = :issued_time, issuance_id = :issuance_id, last_checked = :last_checked, amount_paid = :amount_paid, amount_issued = :amount_issued, updated_at = :updated_at WHERE quote = :quote",
             {
                 "state": quote.state.value,
                 "paid_time": db.to_timestamp(
@@ -1030,6 +929,7 @@ class LedgerCrudSqlite(LedgerCrud):
                 )
                 if quote.paid_time
                 else None,
+                "issuance_id": quote.issuance_id,
                 "issued_time": db.to_timestamp(
                     db.timestamp_from_seconds(quote.issued_time) or ""
                 )
@@ -1241,24 +1141,24 @@ class LedgerCrudSqlite(LedgerCrud):
         keyset: MintKeyset,
         balance_delta: int = 0,
         fees_delta: int = 0,
-        event_id: Optional[str] = None,
         conn: Optional[Connection] = None,
-    ) -> bool:
+    ) -> None:
         if not balance_delta and not fees_delta:
-            return False
+            return
         result = await (conn or db).execute(
             f"""INSERT INTO {db.table_with_schema("keyset_accounting")}
                 (event_id, keyset_id, balance_delta, fees_delta)
                 SELECT :event_id, id, :balance_delta, :fees_delta
                 FROM {db.table_with_schema("keysets")} WHERE id = :keyset_id""",
             {
-                "event_id": event_id or uuid.uuid4().hex,
+                "event_id": uuid.uuid4().hex,
                 "keyset_id": keyset.id,
                 "balance_delta": balance_delta,
                 "fees_delta": fees_delta,
             },
         )
-        return bool(getattr(result, "rowcount", 1))
+        if result.rowcount == 0:
+            raise TransactionError(f"keyset {keyset.id} not found")
 
     async def bump_keyset_balance(
         self,
@@ -1271,50 +1171,6 @@ class LedgerCrudSqlite(LedgerCrud):
         await self._store_keyset_accounting(
             db=db, keyset=keyset, balance_delta=amount, conn=conn
         )
-
-    async def bump_keyset_balance_for_attempt(
-        self,
-        *,
-        db: Database,
-        keyset: MintKeyset,
-        amount: int,
-        event_id: str,
-        conn: Optional[Connection] = None,
-    ) -> bool:
-        if (
-            getattr(self.bump_keyset_balance, "__func__", None)
-            is not LedgerCrudSqlite.bump_keyset_balance
-        ):
-            await self.bump_keyset_balance(
-                db=db, keyset=keyset, amount=amount, conn=conn
-            )
-            return False
-        if not amount:
-            return False
-        inserted = await self._store_keyset_accounting(
-            db=db,
-            keyset=keyset,
-            balance_delta=amount,
-            event_id=event_id,
-            conn=conn,
-        )
-        if not inserted:
-            raise TransactionError(f"keyset {keyset.id} not found")
-        return True
-
-    async def has_keyset_accounting_event(
-        self,
-        *,
-        db: Database,
-        event_id: str,
-        conn: Optional[Connection] = None,
-    ) -> bool:
-        row = await (conn or db).fetchone(
-            f"""SELECT 1 FROM {db.table_with_schema("keyset_accounting")}
-                WHERE event_id = :event_id""",
-            {"event_id": event_id},
-        )
-        return row is not None
 
     async def try_debit_keyset_balance(
         self,

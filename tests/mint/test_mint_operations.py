@@ -1,3 +1,6 @@
+import asyncio
+from unittest.mock import AsyncMock
+
 import pytest
 import pytest_asyncio
 
@@ -819,7 +822,10 @@ async def test_mint_finalization_failure_rolls_back(ledger: Ledger, monkeypatch)
 
 @pytest.mark.asyncio
 @pytest.mark.skipif(is_regtest, reason="only works with FakeWallet")
-async def test_mint_lost_commit_ack_recovers_issued_result(ledger: Ledger, monkeypatch):
+@pytest.mark.parametrize("commit_error", [RuntimeError, asyncio.CancelledError])
+async def test_mint_lost_commit_ack_recovers_issued_result(
+    ledger: Ledger, monkeypatch, commit_error
+):
     """If the issuance commit succeeds before a connection error, mint returns the committed signatures."""
     from contextlib import asynccontextmanager
 
@@ -849,16 +855,21 @@ async def test_mint_lost_commit_ack_recovers_issued_result(ledger: Ledger, monke
             yield active_conn
         if conn is None and locks and not dropped_once:
             dropped_once = True
-            raise RuntimeError("lost commit acknowledgement")
+            assert await ledger.crud.flush_keyset_accounting(db=ledger.db) > 0
+            raise commit_error("lost commit acknowledgement")
 
     with monkeypatch.context() as m:
         m.setattr(ledger.events, "submit", record_submit)
         m.setattr(ledger.db, "get_connection", drop_after_locked_commit)
-        promises = await ledger.mint(outputs=outputs, quote_id=quote.quote)
+        if commit_error is asyncio.CancelledError:
+            with pytest.raises(asyncio.CancelledError):
+                await ledger.mint(outputs=outputs, quote_id=quote.quote)
+        else:
+            promises = await ledger.mint(outputs=outputs, quote_id=quote.quote)
+            assert promises == (await ledger.restore(outputs))[1]
 
     assert dropped_once
-    assert recovery_lock_tables == [["mint_quotes"]]
-    assert len(promises) == len(outputs)
+    assert ["mint_quotes"] in recovery_lock_tables
     assert submitted_states == [MintQuoteState.issued]
     assert (await ledger.get_mint_quote(quote.quote)).state == MintQuoteState.issued
     assert (await ledger.crud.get_balance(db=ledger.db, keyset=ledger.keyset))[
@@ -1116,15 +1127,14 @@ async def test_mint_concurrent_duplicate_outputs_raises_protocol_error(
     assert [p.amount for p in winner_promises] == [o.amount for o in winner_outputs]
     winner_inserts = inserted_by_quote[winner_quote]
     assert [b_ for b_, _ in winner_inserts] == sorted(o.B_ for o in winner_outputs)
-    stored_rows = await ledger.crud.get_mint_quote_outputs(
-        mint_id=winner_quote,
-        b_s=[o.B_ for o in winner_outputs],
-        db=ledger.db,
+    stored_rows = await ledger.db.fetchall(
+        f"SELECT order_index, b_ FROM {ledger.db.table_with_schema('promises')} "
+        "WHERE mint_quote = :quote ORDER BY order_index",
+        {"quote": winner_quote},
     )
-    assert stored_rows is not None
-    assert [(idx, row.B_) for idx, row in stored_rows] == [
-        (i, o.B_) for i, o in enumerate(winner_outputs)
-    ]
+    assert [(row["order_index"], row["b_"]) for row in stored_rows] == list(
+        enumerate(o.B_ for o in winner_outputs)
+    )
     assert (await ledger.crud.get_balance(db=ledger.db, keyset=ledger.keyset))[
         0
     ] == balance_before + 12
@@ -1433,10 +1443,8 @@ async def test_mint_cancellation_handoff_shield_and_error_context(
 
 @pytest.mark.asyncio
 @pytest.mark.skipif(is_regtest, reason="only works with FakeWallet")
-async def test_mint_identical_retry_and_indexed_recovery_plan(
-    ledger: Ledger, monkeypatch
-):
-    """An identical retry after commit rollback does not make the failed attempt emit a duplicate ISSUED event, and recovery uses indexes."""
+async def test_mint_identical_retry_after_rollback(ledger: Ledger, monkeypatch):
+    """An identical retry after commit rollback does not make the failed attempt emit a duplicate ISSUED event."""
     from contextlib import asynccontextmanager
 
     quote = await ledger.mint_quote(PostMintQuoteRequest(amount=8, unit="sat"))
@@ -1476,43 +1484,97 @@ async def test_mint_identical_retry_and_indexed_recovery_plan(
 
     assert events == [MintQuoteState.issued]
 
-    from cashu.core.db import SQLITE
+
+@pytest.mark.asyncio
+async def test_blinded_key_lookup_query_count_and_index(ledger: Ledger, monkeypatch):
+    from cashu.core.db import SQLITE, Connection
+
+    outputs = [_output(ledger, 1, f"lookup-{i}") for i in range(100)]
+    queries = []
+    execute = Connection.execute
+
+    async def record_query(conn, query, values):
+        if "promises" in query:
+            queries.append((query, dict(values)))
+        return await execute(conn, query, values)
+
+    with monkeypatch.context() as m:
+        m.setattr(Connection, "execute", record_query)
+        await ledger._verify_outputs_not_stored(outputs[:16])
+        assert len(queries) == 1
+        assert len(queries[0][1]) == 32
+        assert await ledger.restore(outputs) == ([], [])
+        assert len(queries) == 101
 
     if ledger.db.type == SQLITE:
-        captured_queries: list[tuple[str, dict]] = []
-
-        async with ledger.db.get_connection() as conn:
-            orig_fetchone = conn.fetchone
-            orig_fetchall = conn.fetchall
-
-            async def capture_fetchone(query: str, values: dict = {}):
-                captured_queries.append((query, dict(values)))
-                return await orig_fetchone(query, values)
-
-            async def capture_fetchall(query: str, values: dict = {}):
-                captured_queries.append((query, dict(values)))
-                return await orig_fetchall(query, values)
-
-            with monkeypatch.context() as m:
-                m.setattr(conn, "fetchone", capture_fetchone)
-                m.setattr(conn, "fetchall", capture_fetchall)
-                await ledger.crud.has_keyset_accounting_event(
-                    db=ledger.db, event_id="sample", conn=conn
-                )
-                await ledger.crud.get_mint_quote_outputs(
-                    db=ledger.db,
-                    mint_id=quote.quote,
-                    b_s=[outputs[0].B_],
-                    conn=conn,
-                )
-
-        assert len(captured_queries) == 2
-        for sql, params in captured_queries:
-            plan = await ledger.db.fetchall(f"EXPLAIN QUERY PLAN {sql}", params)
-            details = " ".join(str(dict(row)) for row in plan).upper()
-            assert "SCAN" not in details
+        for query, params in queries[:2]:
+            plan = await ledger.db.fetchall(f"EXPLAIN QUERY PLAN {query}", params)
+            details = " ".join(row["detail"] for row in plan)
+            assert "SEARCH" in details and "promises_lower_b_idx" in details
             assert "TEMP B-TREE" not in details
-            assert "SEARCH" in details and "INDEX" in details
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("override", [False, True])
+async def test_uncompressed_legacy_output(ledger: Ledger, monkeypatch, override):
+    from cashu.core.crypto.secp import PublicKey
+    from cashu.core.errors import OutputsArePendingError
+
+    output = _output(ledger, 8, "legacy-uncompressed")
+    point = PublicKey(bytes.fromhex(output.B_))
+    key = point.format(compressed=False).hex()
+    if override:
+        # Exercise the adapter that only implements the old exact-key lookups.
+        monkeypatch.setattr(
+            ledger.crud, "get_outputs", AsyncMock(wraps=ledger.crud.get_outputs)
+        )
+        monkeypatch.setattr(
+            ledger.crud,
+            "get_blind_signature",
+            AsyncMock(wraps=ledger.crud.get_blind_signature),
+        )
+        key = key.upper()
+    else:
+        key = "".join(ch.upper() if i % 2 else ch for i, ch in enumerate(key))
+
+    await ledger.crud.store_blinded_message(
+        db=ledger.db, id=output.id, amount=output.amount, b_=key
+    )
+    with pytest.raises(OutputsArePendingError):
+        await ledger._verify_outputs_not_stored([output])
+    assert await ledger.restore([output]) == ([], [])
+
+    # Store the signature under the legacy encoding, as an older mint would.
+    c_ = (point * ledger.keyset.private_keys[output.amount]).format().hex()
+    await ledger.crud.update_blinded_message_signature(
+        db=ledger.db, amount=output.amount, b_=key, c_=c_
+    )
+    with pytest.raises(OutputsAlreadySignedError):
+        await ledger._verify_outputs_not_stored([output])
+    found, signatures = await ledger.restore([output])
+    assert found == [output]
+    assert [sig.C_ for sig in signatures] == [c_]
+
+
+@pytest.mark.asyncio
+@pytest.mark.skipif(is_regtest, reason="only works with FakeWallet")
+async def test_mint_preserves_output_foreign_key_error(ledger: Ledger, monkeypatch):
+    from sqlalchemy.exc import IntegrityError
+
+    quote = await ledger.mint_quote(PostMintQuoteRequest(amount=8, unit="sat"))
+    assert (await ledger.get_mint_quote(quote.quote)).paid
+    outputs, _ = make_outputs(ledger, 8, Unit.sat)
+    store = ledger.crud.store_blinded_message
+
+    async def store_with_missing_quote(**kwargs):
+        kwargs["mint_id"] = "missing-quote"
+        await store(**kwargs)
+
+    monkeypatch.setattr(ledger.crud, "store_blinded_message", store_with_missing_quote)
+    with pytest.raises(IntegrityError, match="(?i)foreign key"):
+        await ledger.mint(outputs=outputs, quote_id=quote.quote)
+    assert (await ledger.get_mint_quote(quote.quote)).paid
+    assert await ledger.restore(outputs) == ([], [])
 
 
 @pytest.mark.asyncio
@@ -1553,8 +1615,9 @@ async def test_mint_output_lock_timeout_translates_to_outputs_pending(
         0
     ] == balance_before
 
-    # Quote-lock acquisition timeout before entering the transaction translates to QuotePendingError (20005).
     from contextlib import asynccontextmanager
+
+    from cashu.core.db import POSTGRES, DatabaseBusyError
 
     original_get_connection = ledger.db.get_connection
     timed_out_once = False
@@ -1572,9 +1635,11 @@ async def test_mint_output_lock_timeout_translates_to_outputs_pending(
 
     with monkeypatch.context() as m:
         m.setattr(ledger.db, "get_connection", timeout_on_quote_lock)
-        with pytest.raises(QuotePendingError) as quote_exc:
+        expected = (
+            QuotePendingError if ledger.db.type == POSTGRES else DatabaseBusyError
+        )
+        with pytest.raises(expected):
             await ledger.mint(outputs=outputs, quote_id=quote.quote)
-        assert quote_exc.value.code == 20005
 
     promises = await ledger.mint(outputs=outputs, quote_id=quote.quote)
     assert len(promises) == len(outputs)

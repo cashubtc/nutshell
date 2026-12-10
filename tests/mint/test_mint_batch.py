@@ -513,7 +513,7 @@ async def test_ledger_mint_batch_failed_commit_does_not_misattribute_other_batch
 async def test_ledger_mint_batch_lost_commit_ack_recovers_issued_result(
     ledger: Ledger, wallet: Wallet, monkeypatch
 ):
-    """A batch mint whose commit succeeded before a lost acknowledgement recovers its promises via the accounting witness."""
+    """A batch mint whose commit succeeded before a lost acknowledgement recovers its promises after the accounting queue has been flushed."""
     from contextlib import asynccontextmanager
 
     from cashu.core.base import MintQuoteState
@@ -555,6 +555,7 @@ async def test_ledger_mint_batch_lost_commit_ack_recovers_issued_result(
             yield active_conn
         if conn is None and locks and not dropped_once:
             dropped_once = True
+            assert await ledger.crud.flush_keyset_accounting(db=ledger.db) > 0
             raise RuntimeError("lost batch commit acknowledgement")
 
     with monkeypatch.context() as m:
