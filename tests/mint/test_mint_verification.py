@@ -676,6 +676,34 @@ async def test_verify_outputs_rejects_already_signed(ledger: Ledger):
 
 
 @pytest.mark.asyncio
+async def test_lookup_historical_output_state(ledger: Ledger, monkeypatch):
+    point, _ = step1_alice("historical-output")
+    encoded = point.format(compressed=False).hex()
+    stored_key = "".join(c.upper() if i % 2 else c for i, c in enumerate(encoded))
+    await ledger.crud.store_blinded_message(
+        db=ledger.db, id=ledger.keyset.id, amount=8, b_=stored_key
+    )
+    for method in ("get_outputs", "get_blind_signature"):
+        monkeypatch.setattr(
+            ledger.crud, method, AsyncMock(wraps=getattr(ledger.crud, method))
+        )
+
+    output = BlindedMessage(id=ledger.keyset.id, amount=8, B_=point.format().hex())
+    with pytest.raises(OutputsArePendingError):
+        await ledger._verify_outputs([output])
+
+    await ledger.crud.update_blinded_message_signature(
+        db=ledger.db, amount=8, b_=stored_key, c_="stored-signature"
+    )
+    with pytest.raises(OutputsAlreadySignedError):
+        await ledger._verify_outputs([output])
+    promise = await ledger.crud.get_blind_signature_for_point(
+        db=ledger.db, candidate_bs=ledger._lookup_blinded_message_keys(output.B_)
+    )
+    assert promise and promise.C_ == "stored-signature"
+
+
+@pytest.mark.asyncio
 async def test_verify_outputs_accepts_fresh_outputs(ledger: Ledger):
     o = _blinded_output(ledger, label="fresh")
     await ledger._verify_outputs([o])

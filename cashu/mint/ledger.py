@@ -342,7 +342,7 @@ class Ledger(
                     f"No change to return: backend fee {fee_paid} exceeds wallet's "
                     f"fee reserve {fee_provided} by {-overpaid_fee}."
                 )
-            if melt_id and outputs is not None:
+            if melt_id is not None and outputs is not None:
                 await self.crud.delete_blinded_messages_melt_id(
                     melt_id=melt_id, db=self.db, conn=conn
                 )
@@ -368,16 +368,20 @@ class Ledger(
         # we need to imprint these amounts into the blanket outputs
         for i in range(len(outputs)):
             outputs[i].amount = return_amounts_sorted[i]  # type: ignore
-        if not self._verify_no_duplicate_outputs(outputs):
+        # A paid quote's stored blanks were admitted together. Settle each
+        # reserved row in its original position, including pre-upgrade rows.
+        if melt_id is None and not self._verify_no_duplicate_outputs(outputs):
             raise TransactionError("duplicate promises.")
 
         if sum([b.amount for b in outputs]) > overpaid_fee:
             raise TransactionError("change outputs exceed overpaid fee.")
 
         async with self.db.get_connection(conn) as conn:
-            return_promises = await self._sign_blinded_messages(outputs, conn)
+            return_promises = await self._sign_blinded_messages(
+                outputs, conn, melt_id=melt_id
+            )
             # delete remaining unsigned blank outputs from db
-            if melt_id:
+            if melt_id is not None:
                 await self.crud.delete_blinded_messages_melt_id(
                     melt_id=melt_id, db=self.db, conn=conn
                 )
@@ -1822,8 +1826,10 @@ class Ledger(
         async with self.db.get_connection() as conn:
             for output in outputs:
                 logger.trace(f"looking for promise: {output}")
-                promise = await self.crud.get_blind_signature(
-                    b_=output.B_, db=self.db, conn=conn
+                promise = await self.crud.get_blind_signature_for_point(
+                    candidate_bs=self._lookup_blinded_message_keys(output.B_),
+                    db=self.db,
+                    conn=conn,
                 )
                 if promise is not None:
                     promise.dleq = self._generate_dleq(output, promise)
@@ -1879,7 +1885,7 @@ class Ledger(
                 await self.crud.store_blinded_message(
                     id=keyset.id,
                     amount=output.amount,
-                    b_=output.B_,
+                    b_=self._normalize_blinded_message_b(output.B_),
                     mint_id=mint_id,
                     melt_id=melt_id,
                     swap_id=swap_id,
@@ -1893,6 +1899,7 @@ class Ledger(
         self,
         outputs: List[BlindedMessage],
         conn: Optional[Connection] = None,
+        melt_id: Optional[str] = None,
     ) -> list[BlindedSignature]:
         """Generates a promises (Blind signatures) for given amount and returns a pair (amount, C').
 
@@ -1906,6 +1913,7 @@ class Ledger(
             keyset (Optional[MintKeyset], optional): Which keyset to use. Private keys will be taken from this keyset.
                 If not given will use the keyset of the first output. Defaults to None.
             conn: (Optional[Connection], optional): Database connection to reuse. Will create a new one if not given. Defaults to None.
+            melt_id: (Optional[str], optional): Melt quote that owns the output rows. Defaults to None.
         Returns:
             list[BlindedSignature]: Generated BlindedSignatures.
         """
@@ -1930,16 +1938,26 @@ class Ledger(
         signatures = []
         issued_by_keyset: Dict[str, int] = {}
         async with self.db.get_connection(conn) as conn:
-            for promise in promises:
+            for output, promise in zip(outputs, promises):
                 keyset_id, B_, amount, C_, e, s = promise
                 logger.trace(f"crud: _generate_promise storing promise for {amount}")
-                await self.crud.update_blinded_message_signature(
-                    amount=amount,
-                    b_=B_.format().hex(),
-                    c_=C_.format().hex(),
-                    db=self.db,
-                    conn=conn,
-                )
+                if melt_id is not None:
+                    await self.crud.update_melt_blinded_message_signature(
+                        melt_id=melt_id,
+                        amount=amount,
+                        b_=output.B_,
+                        c_=C_.format().hex(),
+                        db=self.db,
+                        conn=conn,
+                    )
+                else:
+                    await self.crud.update_blinded_message_signature(
+                        amount=amount,
+                        b_=B_.format().hex(),
+                        c_=C_.format().hex(),
+                        db=self.db,
+                        conn=conn,
+                    )
                 logger.trace(f"crud: _generate_promise stored promise for {amount}")
                 signature = BlindedSignature(
                     id=keyset_id,
