@@ -5,6 +5,7 @@ from pathlib import Path
 from typing import Tuple
 
 import bolt11
+import click
 import pytest
 from click.testing import CliRunner
 
@@ -14,7 +15,7 @@ from cashu.core.nuts.nut26 import deserialize as nut26_deserialize
 from cashu.core.nuts.nut26 import serialize as nut26_serialize
 from cashu.core.p2pk import P2PKSecret
 from cashu.core.settings import settings
-from cashu.wallet.cli.cli import cli
+from cashu.wallet.cli.cli import _fiat_amount_to_cents, cli
 from cashu.wallet.wallet import Wallet
 from tests.compatibility import xfail_below_minimum
 from tests.helpers import (
@@ -278,6 +279,19 @@ def test_send_fiat_amount_is_rounded_to_cents(tmp_path, monkeypatch):
     result = runner.invoke(cli, [*prefix, "--unit", "usd", "send", "0.29"])
     assert result.exception is None, result.output
     assert sent_amounts == [29]
+
+
+@pytest.mark.parametrize("amount", [0.125, 0.135, 1.001])
+def test_fiat_amount_with_sub_cent_precision_is_rejected(amount):
+    with pytest.raises(click.BadParameter, match="more than two decimal places"):
+        _fiat_amount_to_cents(amount)
+
+
+@pytest.mark.parametrize(
+    "amount, cents", [(0.29, 29), (0.57, 57), (4.35, 435), (1, 100), (1.1, 110)]
+)
+def test_fiat_amount_to_cents(amount, cents):
+    assert _fiat_amount_to_cents(amount) == cents
 
 
 @xfail_below_minimum
