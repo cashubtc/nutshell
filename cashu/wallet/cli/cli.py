@@ -545,6 +545,16 @@ async def _pay(
     await print_balance(ctx)
 
 
+def _fiat_amount_to_cents(amount: float) -> int:
+    """Convert a USD/EUR amount to cents, rejecting sub-cent precision."""
+    cents = round(amount * 100)
+    if abs(amount * 100 - cents) > 1e-6:
+        raise click.BadParameter(
+            f"{amount} has more than two decimal places.", param_hint="amount"
+        )
+    return cents
+
+
 def _parse_supported_method(spec: str) -> SupportedMethod:
     """Parse a `--method` value of the form `name` or `name:fee`."""
     mn, sep, fee_str = spec.partition(":")
@@ -658,8 +668,11 @@ async def invoice(
     wallet: Wallet = ctx.obj["WALLET"]
     await wallet.load_mint()
     await print_balance(ctx)
-    amount = int(
-        amount * 100) if wallet.unit in [Unit.usd, Unit.eur] else int(amount)
+    amount = (
+        _fiat_amount_to_cents(amount)
+        if wallet.unit in [Unit.usd, Unit.eur]
+        else int(amount)
+    )
     print(f"Requesting invoice for {wallet.unit.str(amount)}.")
     # in case the user wants a specific split, we create a list of amounts
     optional_split = None
@@ -1003,8 +1016,11 @@ async def send_command(
     timelock: Optional[int],
 ):
     wallet: Wallet = ctx.obj["WALLET"]
-    amount = int(
-        amount * 100) if wallet.unit in [Unit.usd, Unit.eur] else int(amount)
+    amount = (
+        _fiat_amount_to_cents(amount)
+        if wallet.unit in [Unit.usd, Unit.eur]
+        else int(amount)
+    )
     await send(
         wallet,
         amount=amount,
