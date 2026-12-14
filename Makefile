@@ -55,7 +55,7 @@ test-wallet-compatibility:
 
 .PHONY: update-cdk-wallet test-cdk-wallet
 update-cdk-wallet:
-	cargo update --manifest-path tests/cdk_wallet/Cargo.toml --package cdk --package cdk-sqlite
+	cargo update --manifest-path tests/cdk_wallet/Cargo.toml --recursive --package cdk --package cdk-sqlite
 
 test-cdk-wallet:
 	CASHU_TEST_CDK=1 \
