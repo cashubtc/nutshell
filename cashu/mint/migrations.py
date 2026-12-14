@@ -1,13 +1,12 @@
-import asyncio
 import copy
 import json
 from typing import List
 
-from sqlalchemy import RowMapping, text
+from sqlalchemy import RowMapping
 
 from ..core.base import MeltQuoteState, MintKeyset, MintQuoteState, Proof
 from ..core.crypto.keys import derive_keyset_id, derive_keyset_id_deprecated
-from ..core.db import POSTGRES, Connection, Database
+from ..core.db import Connection, Database
 from ..core.settings import settings
 
 
@@ -1425,39 +1424,8 @@ async def m045_index_proofs_pending_melt_quote(db: Database):
 async def m047_index_promises_blinded_key(db: Database):
     from .crud import promise_lookup_key_sql
 
-    table = db.table_with_schema("promises")
-    index = "promises_hex_b_idx"
-    definition = f"IF NOT EXISTS {index} ON {table} ({promise_lookup_key_sql()})"
-    if db.type != POSTGRES:
-        await db.execute(f"CREATE INDEX {definition}")
-        return
-
-    # Concurrent index DDL must run outside a transaction. Serialize only
-    # builders of this index so a retry can safely clean up an interrupted build.
-    qualified_index = db.table_with_schema(index)
-    params = {"index": qualified_index}
-    async with db.engine.connect() as conn:
-        await conn.execution_options(isolation_level="AUTOCOMMIT")
-        # A blocking lock query holds a snapshot that the builder may need
-        # to outlive. Between attempts this autocommit session has no snapshot.
-        while not await conn.scalar(
-            text("SELECT pg_try_advisory_lock(hashtextextended(:index, 0))"), params
-        ):
-            await asyncio.sleep(0.1)
-        try:
-            valid = await conn.scalar(
-                text(
-                    "SELECT indisvalid FROM pg_index"
-                    " WHERE indexrelid = to_regclass(:index)"
-                ),
-                params,
-            )
-            if valid:
-                return
-            if valid is False:
-                await conn.exec_driver_sql(f"DROP INDEX CONCURRENTLY {qualified_index}")
-            await conn.exec_driver_sql(f"CREATE INDEX CONCURRENTLY {definition}")
-        finally:
-            await conn.execute(
-                text("SELECT pg_advisory_unlock(hashtextextended(:index, 0))"), params
-            )
+    async with db.connect() as conn:
+        await conn.execute(
+            "CREATE INDEX IF NOT EXISTS promises_hex_b_idx ON"
+            f" {db.table_with_schema('promises')} ({promise_lookup_key_sql()})"
+        )
