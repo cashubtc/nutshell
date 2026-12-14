@@ -21,7 +21,7 @@ from cashu.mint.auth import migrations as auth_migrations
 from cashu.mint.auth.base import User
 from cashu.mint.auth.crud import AuthLedgerCrudSqlite
 from cashu.mint.auth.server import AuthLedger
-from cashu.mint.crud import LedgerCrudSqlite
+from cashu.mint.crud import LedgerCrudSqlite, promise_lookup_key_sql
 from cashu.mint.db.write import DbWriteHelper
 from cashu.mint.ledger import Ledger
 
@@ -699,3 +699,44 @@ async def test_pending_proofs_melt_quote_lookup_and_idempotent_migration(
         db=ledger.db
     )
     assert {q.quote for q in quotes} == {quote_a.quote, quote_b.quote}
+
+
+PROMISES_HEX_B_INDEX = "promises_hex_b_idx"
+
+
+@pytest.mark.asyncio
+async def test_promises_hex_b_index_exists_and_is_used(ledger: Ledger):
+    db = ledger.db
+    await mint_migrations.m047_index_promises_blinded_key(db)
+    expr = promise_lookup_key_sql()
+    query = f"SELECT id, amount, b_, c_ FROM promises WHERE {expr} IN (:b_0, :b_1)"
+    values = {"b_0": "02" + "11" * 32, "b_1": "04" + "11" * 64}
+
+    async with db.connect() as conn:
+        if db.type == SQLITE:
+            rows = await conn.fetchall(
+                "SELECT name FROM sqlite_master"
+                " WHERE type = 'index' AND tbl_name = 'promises'"
+            )
+            names = {row["name"] for row in rows}
+            plan_rows = await conn.fetchall(f"EXPLAIN QUERY PLAN {query}", values)
+            plan = "\n".join(str(row["detail"]) for row in plan_rows)
+            assert PROMISES_HEX_B_INDEX in names
+            assert PROMISES_HEX_B_INDEX in plan, plan
+            assert "SCAN promises" not in plan, plan
+        elif db.type == POSTGRES:
+            rows = await conn.fetchall(
+                "SELECT indexname AS name FROM pg_indexes"
+                " WHERE tablename = 'promises'"
+                " AND schemaname = COALESCE(:schema, current_schema())",
+                {"schema": db.schema},
+            )
+            names = {row["name"] for row in rows}
+            await conn.execute("SET LOCAL enable_seqscan = off")
+            plan_rows = await conn.fetchall(f"EXPLAIN {query}", values)
+            plan = "\n".join(str(next(iter(row.values()))) for row in plan_rows)
+            assert PROMISES_HEX_B_INDEX in names
+            assert PROMISES_HEX_B_INDEX in plan, plan
+            assert "Seq Scan on promises" not in plan, plan
+        else:
+            pytest.skip(f"no index check for {db.type}")

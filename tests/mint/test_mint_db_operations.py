@@ -725,6 +725,70 @@ async def test_update_blinded_message_signature_before_store_blinded_message_err
 
 
 @pytest.mark.asyncio
+async def test_update_blinded_message_signature_only_once(ledger: Ledger):
+    from cashu.core.crypto.b_dhke import step1_alice, step2_bob
+    from cashu.core.crypto.secp import PublicKey
+
+    B_pub, _ = step1_alice("test_sign_blinded_message_only_once")
+    b_hex = B_pub.format().hex()
+    await ledger.crud.store_blinded_message(
+        db=ledger.db, amount=8, b_=b_hex, id=ledger.keyset.id
+    )
+    C_point, _, _ = step2_bob(
+        PublicKey(bytes.fromhex(b_hex)), ledger.keyset.private_keys[8]
+    )
+    await ledger.crud.update_blinded_message_signature(
+        db=ledger.db, amount=8, b_=b_hex, c_=C_point.format().hex()
+    )
+
+    replacement, _, _ = step2_bob(
+        PublicKey(bytes.fromhex(b_hex)), ledger.keyset.private_keys[1]
+    )
+    with pytest.raises(ValueError, match="blinded message already signed"):
+        await ledger.crud.update_blinded_message_signature(
+            db=ledger.db, amount=1, b_=b_hex, c_=replacement.format().hex()
+        )
+
+    row = await ledger.db.fetchone(
+        "SELECT amount, c_ FROM promises WHERE b_ = :b_", {"b_": b_hex}
+    )
+    assert row is not None
+    assert row["amount"] == 8
+    assert row["c_"] == C_point.format().hex()
+
+
+@pytest.mark.asyncio
+async def test_melt_signature_requires_own_unsigned_row(ledger: Ledger, monkeypatch):
+    from unittest.mock import AsyncMock
+
+    from cashu.core.models import PostMintQuoteRequest
+
+    invoice = await ledger.mint_quote(PostMintQuoteRequest(amount=8, unit="sat"))
+    quote = await ledger.melt_quote(
+        PostMeltQuoteRequest(request=invoice.request, unit="sat")
+    )
+    key = "stored-output"
+    await ledger.crud.store_blinded_message(
+        db=ledger.db, id=ledger.keyset.id, amount=0, b_=key, melt_id=quote.quote
+    )
+    update = AsyncMock(wraps=ledger.crud.update_blinded_message_signature)
+    monkeypatch.setattr(ledger.crud, "update_blinded_message_signature", update)
+
+    async def sign(melt_id: str, amount: int):
+        await ledger.crud.update_melt_blinded_message_signature(
+            db=ledger.db, melt_id=melt_id, b_=key, c_="signature", amount=amount
+        )
+
+    with pytest.raises(ValueError, match="unsigned blinded message"):
+        await sign("different-quote", 1)
+    await sign(quote.quote, 8)
+    with pytest.raises(ValueError, match="unsigned blinded message"):
+        await sign(quote.quote, 1)
+    promise = await ledger.crud.get_blind_signature(db=ledger.db, b_=key)
+    assert promise and promise.amount == 8
+
+
+@pytest.mark.asyncio
 async def test_store_blinded_message_duplicate_b_(ledger: Ledger):
     from cashu.core.crypto.b_dhke import step1_alice
 

@@ -1417,3 +1417,13 @@ async def m045_index_proofs_pending_melt_quote(db: Database):
             f" {db.table_with_schema('proofs_pending')} (melt_quote)"
             " WHERE melt_quote IS NOT NULL"
         )
+
+
+async def m047_index_promises_blinded_key(db: Database):
+    from .crud import promise_lookup_key_sql
+
+    async with db.connect() as conn:
+        await conn.execute(
+            "CREATE INDEX IF NOT EXISTS promises_hex_b_idx ON"
+            f" {db.table_with_schema('promises')} ({promise_lookup_key_sql()})"
+        )
