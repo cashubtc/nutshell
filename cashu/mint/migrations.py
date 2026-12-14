@@ -1419,8 +1419,6 @@ async def m045_index_proofs_pending_melt_quote(db: Database):
         )
 
 
-# Version 46 indexed only letter case. Advance the version to index formatted keys
-# on databases that already ran that migration.
 async def m047_index_promises_blinded_key(db: Database):
     from .crud import promise_lookup_key_sql
 
