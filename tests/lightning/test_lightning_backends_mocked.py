@@ -820,6 +820,46 @@ async def test_spark_wraps_invoice_in_sdk_payment_request(operation):
     sdk.send_payment.assert_not_awaited()
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("prefer_spark", [True, False])
+async def test_spark_prefer_spark_setting_reaches_send_options(
+    monkeypatch, prefer_spark
+):
+    import breez_sdk_spark as breez
+
+    from cashu.lightning.sparkl2 import SparkL2Wallet
+
+    monkeypatch.setattr(settings, "mint_spark_prefer_spark", prefer_spark)
+    wallet = SparkL2Wallet(unit=Unit.sat)
+    sdk = AsyncMock()
+    wallet.sdk = sdk
+    payment = breez.Payment(
+        id="payment-id",
+        payment_type=breez.PaymentType.SEND,
+        status=breez.PaymentStatus.COMPLETED,
+        amount=1,
+        fees=0,
+        timestamp=0,
+        method=breez.PaymentMethod.SPARK,
+        details=None,
+        conversion_details=None,
+    )
+    sdk.send_payment.return_value = SimpleNamespace(payment=payment)
+    sdk.prepare_send_payment.return_value = SimpleNamespace(
+        payment_method=SimpleNamespace(
+            is_bolt11_invoice=lambda: True,
+            lightning_fee_sats=7,
+            spark_transfer_fee_sats=0,
+        )
+    )
+
+    result = await wallet.pay_invoice(_quote("lnbcrt1test"), fee_limit_msat=7000)
+
+    assert result.settled
+    request = sdk.send_payment.call_args.args[0]
+    assert request.options.prefer_spark is prefer_spark
+
+
 def _spark_lightning_payment(status, preimage=None, payment_hash="a" * 64):
     import breez_sdk_spark as breez
 
