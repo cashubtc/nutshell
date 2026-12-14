@@ -210,5 +210,5 @@ async def m007_add_keyset_accounting_journal(db: Database):
     await create_keyset_accounting(db)
 
 
-async def m008_index_promises_blinded_key(db: Database):
-    await mint_migrations.m046_index_promises_blinded_key(db)
+async def m009_index_promises_blinded_key(db: Database):
+    await mint_migrations.m047_index_promises_blinded_key(db)

@@ -1,10 +1,11 @@
 import json
+import string
 import uuid
 from abc import ABC, abstractmethod
 from typing import Any, Dict, List, Optional, Tuple
 
 from loguru import logger
-from pydantic import Field
+from pydantic import field_validator
 
 from ..core.base import (
     Amount,
@@ -17,6 +18,7 @@ from ..core.base import (
     Proof,
     Unit,
 )
+from ..core.crypto.secp import PublicKey
 from ..core.db import (
     POSTGRES,
     Connection,
@@ -29,10 +31,25 @@ def _proof_from_row(row: Any) -> Proof:
     return Proof(**{**dict(row), "C": row["c"]})
 
 
+def promise_lookup_key_sql() -> str:
+    """Compare historical hex encodings using the whitespace accepted by bytes.fromhex."""
+    key = "b_"
+    for char in string.whitespace:
+        key = f"replace({key}, '{char}', '')"
+    return f"lower({key})"
+
+
 class _StoredBlindedMessage(BlindedMessage):
     """Preserve the exact database key, including historical uncompressed points."""
 
-    B_: str = Field(max_length=130)
+    B_: str
+
+    @field_validator("B_")
+    @classmethod
+    def validate_stored_key(cls, value: str) -> str:
+        # Settlement updates the reserved row by its exact stored text.
+        PublicKey(bytes.fromhex(value))
+        return value
 
 
 class LedgerCrud(ABC):
@@ -266,7 +283,7 @@ class LedgerCrud(ABC):
         candidate_bs: List[str],
         conn: Optional[Connection] = None,
     ) -> Optional[BlindedSignature]:
-        """Look up a signed point case-insensitively, preferring exact spellings in order."""
+        """Match stored hex case and whitespace variants, preferring exact spellings in order."""
         ...
 
     @abstractmethod
@@ -286,7 +303,7 @@ class LedgerCrud(ABC):
         candidate_bs: List[str],
         conn: Optional[Connection] = None,
     ) -> List[BlindedMessage]:
-        """Return pending and signed rows matching any encoding, ignoring hex case."""
+        """Return pending and signed rows matching any candidate despite stored hex case or whitespace."""
         ...
 
     @abstractmethod
@@ -589,7 +606,7 @@ class LedgerCrudSqlite(LedgerCrud):
         placeholders = ", ".join(f":{name}" for name in params)
         rows = await (conn or db).fetchall(
             f"""SELECT id, amount, b_, c_, order_index FROM {db.table_with_schema("promises")}
-                WHERE LOWER(b_) IN ({placeholders}) AND c_ IS NOT NULL""",
+                WHERE {promise_lookup_key_sql()} IN ({placeholders}) AND c_ IS NOT NULL""",
             params,
         )
         if not rows:
@@ -635,7 +652,7 @@ class LedgerCrudSqlite(LedgerCrud):
             placeholders = ", ".join(f":{name}" for name in params)
             rows = await (conn or db).fetchall(
                 f"""SELECT id, amount, b_, c_ FROM {db.table_with_schema("promises")}
-                    WHERE LOWER(b_) IN ({placeholders})""",
+                    WHERE {promise_lookup_key_sql()} IN ({placeholders})""",
                 params,
             )
             outputs.extend(_StoredBlindedMessage.from_row(row) for row in rows)

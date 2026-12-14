@@ -710,7 +710,7 @@ async def test_promises_index_allows_writes_and_recovers_after_interruption(
     db = ledger.db
     if db.type != POSTGRES:
         pytest.skip("Concurrent index builds require PostgreSQL")
-    await db.execute("DROP INDEX promises_lower_b_idx")
+    await db.execute("DROP INDEX promises_hex_b_idx")
 
     async def find_waiting_builder():
         while True:
@@ -722,7 +722,7 @@ async def test_promises_index_allows_writes_and_recovers_after_interruption(
                 return row["pid"]
             await asyncio.sleep(0.02)
 
-    migrate = mint_migrations.m046_index_promises_blinded_key
+    migrate = mint_migrations.m047_index_promises_blinded_key
     async with db.connect() as writer:
         await writer.execute("LOCK TABLE promises IN ROW EXCLUSIVE MODE")
         build = asyncio.create_task(migrate(db))
@@ -741,7 +741,7 @@ async def test_promises_index_allows_writes_and_recovers_after_interruption(
             build.cancel()
             await asyncio.gather(build, return_exceptions=True)
 
-    validity = "SELECT indisvalid FROM pg_index WHERE indexrelid = 'promises_lower_b_idx'::regclass"
+    validity = "SELECT indisvalid FROM pg_index WHERE indexrelid = 'promises_hex_b_idx'::regclass"
     assert not (await db.fetchone(validity))["indisvalid"]
     await asyncio.gather(migrate(db), migrate(db))
     assert (await db.fetchone(validity))["indisvalid"]
