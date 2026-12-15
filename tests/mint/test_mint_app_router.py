@@ -227,10 +227,18 @@ def test_catch_exceptions_maps_cashu_errors_to_json():
 
 
 @pytest.mark.parametrize(
-    ("exc", "status_code"),
-    [(RuntimeError("boom"), 400), (DatabaseBusyError("busy"), 503)],
+    ("exc", "status_code", "log_method"),
+    [
+        (RuntimeError("boom"), 400, "error"),
+        (DatabaseBusyError("busy"), 503, "warning"),
+    ],
 )
-def test_catch_exceptions_maps_generic_errors_to_json(exc, status_code):
+def test_catch_exceptions_maps_generic_errors_to_json(
+    monkeypatch, exc, status_code, log_method
+):
+    logged: list[str] = []
+    monkeypatch.setattr(app_module.logger, log_method, logged.append)
+
     app = FastAPI()
     app.middleware("http")(app_module.catch_exceptions)
 
@@ -242,6 +250,7 @@ def test_catch_exceptions_maps_generic_errors_to_json(exc, status_code):
     response = client.get("/boom")
     assert response.status_code == status_code
     assert response.json() == {"detail": str(exc), "code": 0}
+    assert any(str(exc) in message for message in logged)
 
 
 @pytest.mark.asyncio

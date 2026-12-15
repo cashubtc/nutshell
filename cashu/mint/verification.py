@@ -267,11 +267,13 @@ class LedgerVerification(
         """
         if not outputs:
             return []
-        keys = [
-            b
-            for output in outputs
-            for b in self._lookup_blinded_message_keys(output.B_)
-        ]
+        keys = list(
+            dict.fromkeys(
+                b
+                for output in outputs
+                for b in self._lookup_blinded_message_keys(output.B_)
+            )
+        )
         async with self.db.get_connection(conn) as conn:
             return await self.crud.get_outputs_for_blinded_keys(
                 candidate_bs=keys, db=self.db, conn=conn

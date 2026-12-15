@@ -951,7 +951,8 @@ class Ledger(
         quote_ids: Sequence[str],
         exc: BaseException,
     ) -> None:
-        """Translate quote-lock acquisition exhaustion into a protocol quote-state error."""
+        """Translate quote-lock acquisition exhaustion into a quote-state or busy error."""
+        state_checked = False
         try:
             async with self.db.get_connection() as conn:
                 for quote_id in quote_ids:
@@ -966,11 +967,12 @@ class Ledger(
                         raise QuoteAlreadyIssuedError() from exc
                     if quote.state != MintQuoteState.paid:
                         raise QuoteNotPaidError() from exc
+            state_checked = True
         except CashuError:
             raise
         except Exception:
             pass
-        if self.db.type == POSTGRES:
+        if self.db.type == POSTGRES and state_checked:
             raise QuotePendingError("Mint quote already pending.") from exc
         raise DatabaseBusyError("Mint database is busy. Please retry.") from exc
 
@@ -1032,6 +1034,7 @@ class Ledger(
                     or str(exc.orig) == "UNIQUE constraint failed: promises.b_"
                 ):
                     await self._verify_outputs_not_stored(outputs)
+                    raise OutputsArePendingError() from exc
                 raise
             except asyncio.CancelledError as exc:
                 if not (

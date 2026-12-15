@@ -46,7 +46,7 @@ async def test_current_quote_schema_loads_current_fields(tmp_path):
             )
         }
 
-    assert {"amount_paid", "amount_issued", "updated_at"} <= mint_columns
+    assert {"amount_paid", "amount_issued", "updated_at", "issuance_id"} <= mint_columns
     assert "proof" in melt_columns
     assert "payment_preimage" not in melt_columns
     assert "outputs" not in melt_columns
@@ -740,3 +740,95 @@ async def test_promises_hex_b_index_exists_and_is_used(ledger: Ledger):
             assert "Seq Scan on promises" not in plan, plan
         else:
             pytest.skip(f"no index check for {db.type}")
+
+
+@pytest.mark.asyncio
+async def test_m048_mint_quote_issuance_id(tmp_path):
+    location = settings.mint_test_database
+    db = Database(
+        "ext_mint_quote_issuance_id_test",
+        location if "://" in location else str(tmp_path),
+    )
+    table = db.table_with_schema("mint_quotes")
+    crud = LedgerCrudSqlite()
+    try:
+        async with db.connect() as conn:
+            if db.type != SQLITE:
+                await conn.execute("CREATE SCHEMA mint_quote_issuance_id_test")
+            await conn.execute(
+                f"""
+                CREATE TABLE {table} (
+                    quote TEXT PRIMARY KEY,
+                    method TEXT NOT NULL,
+                    request TEXT NOT NULL,
+                    checking_id TEXT NOT NULL,
+                    unit TEXT NOT NULL,
+                    amount INT NOT NULL,
+                    created_time TIMESTAMP,
+                    paid_time TIMESTAMP,
+                    state TEXT NOT NULL,
+                    pubkey TEXT,
+                    issued_time TIMESTAMP,
+                    last_checked TIMESTAMP,
+                    amount_paid INT DEFAULT 0,
+                    amount_issued INT DEFAULT 0,
+                    updated_at TIMESTAMP
+                )
+                """
+            )
+            now = db.to_timestamp(db.timestamp_from_seconds(1000) or "")
+            await conn.execute(
+                f"""
+                INSERT INTO {table} (
+                    quote, method, request, checking_id, unit, amount,
+                    created_time, paid_time, state, issued_time,
+                    amount_paid, amount_issued, updated_at
+                )
+                VALUES
+                    ('pre-m048-paid', 'bolt11', 'req-paid', 'chk-paid', 'sat', 16, :now, :now, 'PAID', NULL, 16, 0, :now),
+                    ('pre-m048-issued', 'bolt11', 'req-issued', 'chk-issued', 'sat', 32, :now, :now, 'ISSUED', :now, 32, 32, :now)
+                """,
+                {"now": now},
+            )
+
+        await mint_migrations.m048_mint_quote_issuance_id(db)
+
+        paid_quote = await crud.get_mint_quote(quote_id="pre-m048-paid", db=db)
+        issued_quote = await crud.get_mint_quote(quote_id="pre-m048-issued", db=db)
+        assert paid_quote is not None
+        assert paid_quote.state == MintQuoteState.paid
+        assert paid_quote.issuance_id is None
+        assert issued_quote is not None
+        assert issued_quote.state == MintQuoteState.issued
+        assert issued_quote.issuance_id is None
+
+        paid_quote.state = MintQuoteState.issued
+        paid_quote.issuance_id = "attempt-1"
+        await crud.update_mint_quote(quote=paid_quote, db=db)
+        reloaded = await crud.get_mint_quote(quote_id="pre-m048-paid", db=db)
+        assert reloaded is not None
+        assert reloaded.state == MintQuoteState.issued
+        assert reloaded.issuance_id == "attempt-1"
+        assert "issuance_id" not in reloaded.model_dump()
+
+        new_quote = MintQuote(
+            quote="post-m048-quote",
+            method="bolt11",
+            request="req-new",
+            checking_id="chk-new",
+            unit="sat",
+            amount=8,
+            state=MintQuoteState.issued,
+            created_time=1000,
+            paid_time=1000,
+            issued_time=1000,
+            issuance_id="attempt-2",
+        )
+        await crud.store_mint_quote(quote=new_quote, db=db)
+        loaded_new = await crud.get_mint_quote(quote_id="post-m048-quote", db=db)
+        assert loaded_new is not None
+        assert loaded_new.issuance_id == "attempt-2"
+    finally:
+        if db.type != SQLITE:
+            await db.execute("DROP SCHEMA mint_quote_issuance_id_test CASCADE")
+        await db.engine.dispose()

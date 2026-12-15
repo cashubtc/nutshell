@@ -1433,6 +1433,94 @@ async def test_mint_preserves_output_foreign_key_error(ledger: Ledger, monkeypat
 
 @pytest.mark.asyncio
 @pytest.mark.skipif(is_regtest, reason="only works with FakeWallet")
+@pytest.mark.parametrize("backend", ["sqlite", "postgres"])
+async def test_mint_transient_unique_output_conflict_raises_outputs_pending(
+    ledger: Ledger, monkeypatch, backend
+):
+    """A confirmed promises.b_ unique violation raises OutputsArePendingError even if the competing row disappears."""
+
+    class FakePgUniqueError(Exception):
+        sqlstate = "23505"
+
+    quote = await ledger.mint_quote(PostMintQuoteRequest(amount=8, unit="sat"))
+    assert (await ledger.get_mint_quote(quote.quote)).paid
+    outputs, _ = make_outputs(ledger, 8, Unit.sat)
+    balance_before, _ = await ledger.crud.get_balance(
+        db=ledger.db, keyset=ledger.keyset
+    )
+
+    async def raise_transient_unique(**kwargs):
+        orig = (
+            Exception("UNIQUE constraint failed: promises.b_")
+            if backend == "sqlite"
+            else FakePgUniqueError("duplicate key value violates unique constraint")
+        )
+        raise IntegrityError("INSERT INTO promises ...", {}, orig)
+
+    with monkeypatch.context() as m:
+        m.setattr(ledger.crud, "store_blinded_message", raise_transient_unique)
+        with pytest.raises(OutputsArePendingError) as exc_info:
+            await ledger.mint(outputs=outputs, quote_id=quote.quote)
+        assert exc_info.value.code == 11004
+
+    assert (await ledger.get_mint_quote(quote.quote)).paid
+    assert (await ledger.crud.get_balance(db=ledger.db, keyset=ledger.keyset))[
+        0
+    ] == balance_before
+    assert await ledger.restore(outputs) == ([], [])
+
+
+@pytest.mark.asyncio
+@pytest.mark.skipif(is_regtest, reason="only works with FakeWallet")
+async def test_mint_postgres_lock_conflict_state_read_failure_raises_database_busy(
+    ledger: Ledger, monkeypatch
+):
+    """On PostgreSQL, if reading quote state after lock exhaustion fails, mint raises DatabaseBusyError."""
+    quote = await ledger.mint_quote(PostMintQuoteRequest(amount=8, unit="sat"))
+    assert (await ledger.get_mint_quote(quote.quote)).paid
+    outputs, _ = make_outputs(ledger, 8, Unit.sat)
+
+    @asynccontextmanager
+    async def fail_lock_and_state_read(conn=None, locks=None):
+        if locks:
+            raise Exception(
+                "failed to acquire database locks [mint_quotes] after 5s and 6 trials"
+            )
+        raise RuntimeError("database connection unavailable")
+        yield  # pragma: no cover
+
+    with monkeypatch.context() as m:
+        m.setattr(ledger.db, "type", POSTGRES)
+        m.setattr(ledger.db, "get_connection", fail_lock_and_state_read)
+        with pytest.raises(DatabaseBusyError):
+            await ledger._issue_mint_quotes([quote.quote], outputs)
+
+
+@pytest.mark.asyncio
+async def test_verify_outputs_not_stored_deduplicates_candidate_keys(
+    ledger: Ledger, monkeypatch
+):
+    """Direct calls to _verify_outputs_not_stored pass deduplicated candidate keys to CRUD."""
+    output = _output(ledger, 8, "dedup-candidate-keys")
+    seen_candidates: list[list[str]] = []
+    original_lookup = ledger.crud.get_outputs_for_blinded_keys
+
+    async def record_lookup(*, candidate_bs, db, conn=None):
+        seen_candidates.append(list(candidate_bs))
+        return await original_lookup(candidate_bs=candidate_bs, db=db, conn=conn)
+
+    with monkeypatch.context() as m:
+        m.setattr(ledger.crud, "get_outputs_for_blinded_keys", record_lookup)
+        await ledger._verify_outputs_not_stored(
+            [output, output.model_copy(update={"B_": output.B_.upper()})]
+        )
+
+    assert len(seen_candidates) == 1
+    assert len(seen_candidates[0]) == len(set(seen_candidates[0]))
+
+
+@pytest.mark.asyncio
+@pytest.mark.skipif(is_regtest, reason="only works with FakeWallet")
 async def test_mint_output_lock_timeout_translates_to_outputs_pending(
     ledger: Ledger, monkeypatch
 ):

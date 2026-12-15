@@ -96,6 +96,7 @@ async def catch_exceptions(request: Request, call_next):
             err_message = e.args[0] if e.args else "Unknown error"
 
         if isinstance(e, DatabaseBusyError):
+            logger.warning(f"DatabaseBusyError: {err_message}")
             return JSONResponse(
                 status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
                 content={"detail": err_message, "code": 0},
