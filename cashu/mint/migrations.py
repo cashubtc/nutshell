@@ -8,6 +8,7 @@ from ..core.base import MeltQuoteState, MintKeyset, MintQuoteState, Proof
 from ..core.crypto.keys import derive_keyset_id, derive_keyset_id_deprecated
 from ..core.db import Connection, Database
 from ..core.settings import settings
+from .accounting import create_keyset_accounting
 
 
 async def m000_create_migrations_table(conn: Connection):
@@ -1400,8 +1401,6 @@ async def m044_add_keyset_accounting_journal(db: Database):
 
     Stop all mint workers before upgrading or downgrading this schema.
     """
-    from .accounting import create_keyset_accounting
-
     await create_keyset_accounting(db)
 
 
@@ -1426,4 +1425,12 @@ async def m047_index_promises_blinded_key(db: Database):
         await conn.execute(
             "CREATE INDEX IF NOT EXISTS promises_hex_b_idx ON"
             f" {db.table_with_schema('promises')} ({promise_lookup_key_sql()})"
+        )
+
+
+async def m048_mint_quote_issuance_id(db: Database):
+    """Identify the transaction that issued a quote after an ambiguous commit."""
+    async with db.connect() as conn:
+        await conn.execute(
+            f"ALTER TABLE {db.table_with_schema('mint_quotes')} ADD COLUMN issuance_id TEXT"
         )

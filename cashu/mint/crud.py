@@ -25,6 +25,7 @@ from ..core.db import (
     Database,
     LockOptions,
 )
+from ..core.errors import TransactionError
 
 
 def _proof_from_row(row: Any) -> Proof:
@@ -782,8 +783,8 @@ class LedgerCrudSqlite(LedgerCrud):
         await (conn or db).execute(
             f"""
             INSERT INTO {db.table_with_schema("mint_quotes")}
-            (quote, method, request, checking_id, unit, amount, state, created_time, paid_time, issued_time, last_checked, pubkey, amount_paid, amount_issued, updated_at)
-            VALUES (:quote, :method, :request, :checking_id, :unit, :amount, :state, :created_time, :paid_time, :issued_time, :last_checked, :pubkey, :amount_paid, :amount_issued, :updated_at)
+            (quote, method, request, checking_id, unit, amount, state, created_time, paid_time, issued_time, issuance_id, last_checked, pubkey, amount_paid, amount_issued, updated_at)
+            VALUES (:quote, :method, :request, :checking_id, :unit, :amount, :state, :created_time, :paid_time, :issued_time, :issuance_id, :last_checked, :pubkey, :amount_paid, :amount_issued, :updated_at)
             """,
             {
                 "quote": quote.quote,
@@ -801,6 +802,7 @@ class LedgerCrudSqlite(LedgerCrud):
                 )
                 if quote.paid_time
                 else None,
+                "issuance_id": quote.issuance_id,
                 "issued_time": db.to_timestamp(
                     db.timestamp_from_seconds(quote.issued_time) or ""
                 )
@@ -880,7 +882,7 @@ class LedgerCrudSqlite(LedgerCrud):
         conn: Optional[Connection] = None,
     ) -> None:
         await (conn or db).execute(
-            f"UPDATE {db.table_with_schema('mint_quotes')} SET state = :state, paid_time = :paid_time, issued_time = :issued_time, last_checked = :last_checked, amount_paid = :amount_paid, amount_issued = :amount_issued, updated_at = :updated_at WHERE quote = :quote",
+            f"UPDATE {db.table_with_schema('mint_quotes')} SET state = :state, paid_time = :paid_time, issued_time = :issued_time, issuance_id = :issuance_id, last_checked = :last_checked, amount_paid = :amount_paid, amount_issued = :amount_issued, updated_at = :updated_at WHERE quote = :quote",
             {
                 "state": quote.state.value,
                 "paid_time": db.to_timestamp(
@@ -888,6 +890,7 @@ class LedgerCrudSqlite(LedgerCrud):
                 )
                 if quote.paid_time
                 else None,
+                "issuance_id": quote.issuance_id,
                 "issued_time": db.to_timestamp(
                     db.timestamp_from_seconds(quote.issued_time) or ""
                 )
@@ -1103,7 +1106,7 @@ class LedgerCrudSqlite(LedgerCrud):
     ) -> None:
         if not balance_delta and not fees_delta:
             return
-        await (conn or db).execute(
+        result = await (conn or db).execute(
             f"""INSERT INTO {db.table_with_schema("keyset_accounting")}
                 (event_id, keyset_id, balance_delta, fees_delta)
                 SELECT :event_id, id, :balance_delta, :fees_delta
@@ -1115,6 +1118,8 @@ class LedgerCrudSqlite(LedgerCrud):
                 "fees_delta": fees_delta,
             },
         )
+        if result.rowcount == 0:
+            raise TransactionError(f"keyset {keyset.id} not found")
 
     async def bump_keyset_balance(
         self,
