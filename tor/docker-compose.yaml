@@ -1,6 +1,6 @@
 services:
   mint:
-    image: cashubtc/nutshell:0.22.1
+    image: cashubtc/nutshell:1.0.0
   #  build:
   #   context: ..
   #   dockerfile: Dockerfile

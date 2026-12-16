@@ -6,7 +6,7 @@ on:
   workflow_dispatch:
     inputs:
       tag_name:
-        description: 'Tag to build and push (e.g. 0.22.1)'
+        description: 'Tag to build and push (e.g. 1.0.0)'
         required: true
         type: string
 
