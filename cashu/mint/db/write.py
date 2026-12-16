@@ -1,7 +1,7 @@
 import secrets
 import time
 import uuid
-from typing import Callable, Dict, List, Optional, Union
+from typing import Callable, Dict, List, Optional, Sequence, Union
 
 from loguru import logger
 
@@ -27,7 +27,7 @@ from ...core.errors import (
 from ...core.settings import settings
 from ..crud import LedgerCrud
 from ..events.events import LedgerEventManager
-from .locks import ProofLockOptions
+from .locks import ProofLockOptions, mint_quotes_lock
 from .read import DbReadHelper
 
 
@@ -236,13 +236,7 @@ class DbWriteHelper:
         """
         quote: Union[MintQuote, None] = None
         async with self.db.get_connection(
-            locks=[
-                LockOptions(
-                    table="mint_quotes",
-                    select_statement="quote = :quote",
-                    parameters={"quote": quote_id},
-                )
-            ],
+            locks=[mint_quotes_lock([quote_id])],
         ) as conn:
             # get mint quote from db and check if it is already pending
             quote = await self.crud.get_mint_quote(
@@ -276,23 +270,8 @@ class DbWriteHelper:
             return []
 
         quotes: List[MintQuote] = []
-        # Sort quote_ids to ensure consistent locking order
-        sorted_quote_ids = sorted(quote_ids)
-        lock_parameters = {f"quote_{i}": q for i, q in enumerate(sorted_quote_ids)}
-        lock_select_statement = (
-            "quote IN ("
-            + ", ".join([f":quote_{i}" for i in range(len(sorted_quote_ids))])
-            + ")"
-        )
-
         async with self.db.get_connection(
-            locks=[
-                LockOptions(
-                    table="mint_quotes",
-                    select_statement=lock_select_statement,
-                    parameters=lock_parameters,
-                )
-            ],
+            locks=[mint_quotes_lock(quote_ids)],
         ) as conn:
             for quote_id in quote_ids:
                 quote = await self.crud.get_mint_quote(
@@ -316,6 +295,39 @@ class DbWriteHelper:
                 quotes.append(quote)
         return quotes
 
+    async def _verify_mint_quotes_for_issuance(
+        self, quote_ids: Sequence[str], conn: Connection
+    ) -> List[MintQuote]:
+        """Load and validate locked mint quotes before issuing outputs."""
+        quotes: List[MintQuote] = []
+        for quote_id in quote_ids:
+            quote = await self.crud.get_mint_quote(
+                quote_id=quote_id, db=self.db, conn=conn
+            )
+            if not quote:
+                raise TransactionError(f"Mint quote {quote_id} not found.")
+            if quote.pending:
+                raise QuotePendingError("Mint quote already pending.")
+            if quote.issued:
+                raise QuoteAlreadyIssuedError()
+            if not quote.paid:
+                raise QuoteNotPaidError()
+            quotes.append(quote)
+        return quotes
+
+    async def _mark_mint_quotes_issued(
+        self, quotes: Sequence[MintQuote], issuance_id: str, conn: Connection
+    ) -> List[MintQuote]:
+        """Persist the ISSUED state on locked and validated mint quotes."""
+        issued_quotes: List[MintQuote] = []
+        for quote in quotes:
+            quote.issuance_id = issuance_id
+            self._set_mint_quote_state(quote, MintQuoteState.issued)
+            logger.trace(f"crud: setting quote {quote.quote} as ISSUED")
+            await self.crud.update_mint_quote(quote=quote, db=self.db, conn=conn)
+            issued_quotes.append(quote)
+        return issued_quotes
+
     async def _unset_mint_quote_pending(
         self, quote_id: str, state: MintQuoteState
     ) -> MintQuote:
@@ -327,13 +339,7 @@ class DbWriteHelper:
         """
         quote: Union[MintQuote, None] = None
         async with self.db.get_connection(
-            locks=[
-                LockOptions(
-                    table="mint_quotes",
-                    select_statement="quote = :quote",
-                    parameters={"quote": quote_id},
-                )
-            ],
+            locks=[mint_quotes_lock([quote_id])],
         ) as conn:
             # get mint quote from db and check if it is pending
             quote = await self.crud.get_mint_quote(
@@ -368,21 +374,8 @@ class DbWriteHelper:
             return []
 
         quotes: List[MintQuote] = []
-        lock_parameters = {f"quote_{i}": q for i, q in enumerate(quote_ids)}
-        lock_select_statement = (
-            "quote IN ("
-            + ", ".join([f":quote_{i}" for i in range(len(quote_ids))])
-            + ")"
-        )
-
         async with self.db.get_connection(
-            locks=[
-                LockOptions(
-                    table="mint_quotes",
-                    select_statement=lock_select_statement,
-                    parameters=lock_parameters,
-                )
-            ],
+            locks=[mint_quotes_lock(quote_ids)],
         ) as conn:
             for quote_id in quote_ids:
                 quote = await self.crud.get_mint_quote(

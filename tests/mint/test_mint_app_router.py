@@ -13,6 +13,7 @@ from cashu.core.base import (
     ProofState,
     Unit,
 )
+from cashu.core.db import DatabaseBusyError
 from cashu.core.errors import NotAllowedError
 from cashu.core.settings import settings
 from cashu.mint import app as app_module
@@ -225,18 +226,31 @@ def test_catch_exceptions_maps_cashu_errors_to_json():
     assert response.json() == {"detail": "nope", "code": NotAllowedError.code}
 
 
-def test_catch_exceptions_maps_generic_errors_to_json():
+@pytest.mark.parametrize(
+    ("exc", "status_code", "log_method"),
+    [
+        (RuntimeError("boom"), 400, "error"),
+        (DatabaseBusyError("busy"), 503, "warning"),
+    ],
+)
+def test_catch_exceptions_maps_generic_errors_to_json(
+    monkeypatch, exc, status_code, log_method
+):
+    logged: list[str] = []
+    monkeypatch.setattr(app_module.logger, log_method, logged.append)
+
     app = FastAPI()
     app.middleware("http")(app_module.catch_exceptions)
 
     @app.get("/boom")
     async def boom_route():
-        raise RuntimeError("boom")
+        raise exc
 
     client = TestClient(app)
     response = client.get("/boom")
-    assert response.status_code == 400
-    assert response.json() == {"detail": "boom", "code": 0}
+    assert response.status_code == status_code
+    assert response.json() == {"detail": str(exc), "code": 0}
+    assert any(str(exc) in message for message in logged)
 
 
 @pytest.mark.asyncio

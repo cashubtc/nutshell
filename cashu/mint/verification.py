@@ -217,6 +217,15 @@ class LedgerVerification(
         if not self._verify_no_duplicate_outputs(outputs):
             raise TransactionDuplicateOutputsError()
         # verify that outputs have not been stored or signed before
+        await self._verify_outputs_not_stored(outputs, conn)
+
+        logger.trace(f"Verified {len(outputs)} outputs.")
+
+    async def _verify_outputs_not_stored(
+        self,
+        outputs: List[BlindedMessage],
+        conn: Optional[Connection] = None,
+    ) -> None:
         stored_before = await self._check_outputs_pending_or_issued_before(
             outputs, conn
         )
@@ -226,8 +235,6 @@ class LedgerVerification(
                 raise OutputsAlreadySignedError()
             else:
                 raise OutputsArePendingError()
-
-        logger.trace(f"Verified {len(outputs)} outputs.")
 
     def _verify_inputs_and_outputs_together(
         self,
@@ -260,11 +267,13 @@ class LedgerVerification(
         """
         if not outputs:
             return []
-        keys = [
-            b
-            for output in outputs
-            for b in self._lookup_blinded_message_keys(output.B_)
-        ]
+        keys = list(
+            dict.fromkeys(
+                b
+                for output in outputs
+                for b in self._lookup_blinded_message_keys(output.B_)
+            )
+        )
         async with self.db.get_connection(conn) as conn:
             return await self.crud.get_outputs_for_blinded_keys(
                 candidate_bs=keys, db=self.db, conn=conn

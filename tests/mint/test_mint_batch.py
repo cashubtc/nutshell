@@ -1,10 +1,15 @@
 import asyncio
 import os
+from contextlib import asynccontextmanager
 
 import pytest
 import pytest_asyncio
+from pydantic import ValidationError
 
+from cashu.core.base import MintQuoteState
+from cashu.core.constants import MAX_QUOTE_ID_LEN
 from cashu.core.crypto.secp import PrivateKey
+from cashu.core.errors import QuoteAlreadyIssuedError
 from cashu.core.models import PostMintBatchRequest, PostMintQuoteCheckRequest
 from cashu.core.nuts import nut20
 from cashu.core.settings import settings
@@ -261,10 +266,6 @@ async def test_ledger_mint_batch_and_normal_mint_race(ledger: Ledger, wallet: Wa
 
 
 def test_mint_batch_and_check_validation():
-    from pydantic import ValidationError
-
-    from cashu.core.constants import MAX_QUOTE_ID_LEN
-
     # 1. Check PostMintBatchRequest with too long quote ID
     long_quote = "a" * (MAX_QUOTE_ID_LEN + 1)
     with pytest.raises(ValidationError) as excinfo:
@@ -299,19 +300,20 @@ def test_mint_batch_and_check_validation():
 
 
 @pytest.mark.asyncio
-async def test_ledger_mint_batch_post_sign_failure_leaves_pending(
+async def test_ledger_mint_batch_finalization_failure_rolls_back(
     ledger: Ledger, wallet: Wallet, monkeypatch
 ):
-    from cashu.core.base import MintQuoteState
-
+    """A failure or cancellation during batch mint finalization rolls back cleanly."""
     await wallet.load_mint()
     mint_quote1 = await wallet.request_mint(64)
     mint_quote2 = await wallet.request_mint(32)
 
     await pay_if_regtest(mint_quote1.request)
     await pay_if_regtest(mint_quote2.request)
+    assert (await ledger.get_mint_quote(mint_quote1.quote)).state == MintQuoteState.paid
+    assert (await ledger.get_mint_quote(mint_quote2.quote)).state == MintQuoteState.paid
 
-    secrets, rs, derivation_paths = await wallet.generate_secrets_from_to(10000, 10001)
+    secrets, rs, _ = await wallet.generate_secrets_from_to(10000, 10001)
     outputs, rs = wallet._construct_outputs([64, 32], secrets, rs)
 
     assert mint_quote1.privkey
@@ -320,19 +322,6 @@ async def test_ledger_mint_batch_post_sign_failure_leaves_pending(
     sig1 = nut20.sign_mint_quote(mint_quote1.quote, outputs, mint_quote1.privkey)
     sig2 = nut20.sign_mint_quote(mint_quote2.quote, outputs, mint_quote2.privkey)
 
-    original_unset_mint_quotes_pending = ledger.db_write._unset_mint_quotes_pending
-
-    async def mock_unset_mint_quotes_pending(quote_ids, state):
-        if state == MintQuoteState.issued:
-            raise Exception("failed to acquire database lock on mint_quotes")
-        return await original_unset_mint_quotes_pending(quote_ids, state)
-
-    monkeypatch.setattr(
-        ledger.db_write,
-        "_unset_mint_quotes_pending",
-        mock_unset_mint_quotes_pending,
-    )
-
     req = PostMintBatchRequest(
         quotes=[mint_quote1.quote, mint_quote2.quote],
         quote_amounts=[64, 32],
@@ -340,39 +329,234 @@ async def test_ledger_mint_batch_post_sign_failure_leaves_pending(
         signatures=[sig1, sig2],
     )
 
-    # Calling mint_batch should raise our simulated exception
-    with pytest.raises(Exception) as exc:
-        await ledger.mint_batch(req)
-    assert "failed to acquire database lock on mint_quotes" in str(exc.value)
-
-    # Verify that the quotes are left in PENDING state (not reverted to PAID)
-    q1 = await ledger.get_mint_quote(mint_quote1.quote)
-    q2 = await ledger.get_mint_quote(mint_quote2.quote)
-    assert q1 is not None
-    assert q2 is not None
-    assert q1.state == MintQuoteState.pending
-    assert q2.state == MintQuoteState.pending
-
-    # Re-minting with the same quotes should fail because they are PENDING (which prevents double-issuance)
-    monkeypatch.undo()  # restore original unset_mint_quotes_pending so we can attempt a normal mint, but it should fail on pending check
-
-    secrets2, rs2, derivation_paths2 = await wallet.generate_secrets_from_to(
-        10002, 10003
+    balance_before, _ = await ledger.crud.get_balance(
+        db=ledger.db, keyset=ledger.keyset
     )
-    outputs2, rs2 = wallet._construct_outputs([64, 32], secrets2, rs2)
-    sig1_2 = nut20.sign_mint_quote(mint_quote1.quote, outputs2, mint_quote1.privkey)
-    sig2_2 = nut20.sign_mint_quote(mint_quote2.quote, outputs2, mint_quote2.privkey)
+    tracked_quotes = {mint_quote1.quote, mint_quote2.quote}
+    submitted_states = []
+    original_submit = ledger.events.submit
 
+    async def record_submit(event):
+        if getattr(event, "quote", None) in tracked_quotes:
+            submitted_states.append((event.quote, event.state))
+        await original_submit(event)
+
+    update_mint_quote = ledger.crud.update_mint_quote
+    issued_writes = 0
+
+    async def fail_after_final_issued(*, quote, db, conn=None):
+        nonlocal issued_writes
+        await update_mint_quote(quote=quote, db=db, conn=conn)
+        if quote.state == MintQuoteState.issued:
+            issued_writes += 1
+            if issued_writes == 2:
+                raise RuntimeError("failed to finalize batch mint")
+
+    with monkeypatch.context() as m:
+        m.setattr(ledger.events, "submit", record_submit)
+        m.setattr(ledger.crud, "update_mint_quote", fail_after_final_issued)
+        with pytest.raises(RuntimeError, match="failed to finalize batch mint"):
+            await ledger.mint_batch(req)
+
+    assert issued_writes == 2
+    assert submitted_states == []
+    _, signatures = await ledger.restore(outputs)
+    assert signatures == []
+    assert (await ledger.crud.get_balance(db=ledger.db, keyset=ledger.keyset))[
+        0
+    ] == balance_before
+    for quote_id in (mint_quote1.quote, mint_quote2.quote):
+        quote = await ledger.get_mint_quote(quote_id)
+        assert quote.state == MintQuoteState.paid
+
+    async def cancel_after_sign(*, quote, db, conn=None):
+        await update_mint_quote(quote=quote, db=db, conn=conn)
+        if quote.state == MintQuoteState.issued:
+            raise asyncio.CancelledError()
+
+    with monkeypatch.context() as m:
+        m.setattr(ledger.crud, "update_mint_quote", cancel_after_sign)
+        with pytest.raises(asyncio.CancelledError):
+            await ledger.mint_batch(req)
+
+    _, signatures = await ledger.restore(outputs)
+    assert signatures == []
+    for quote_id in (mint_quote1.quote, mint_quote2.quote):
+        quote = await ledger.get_mint_quote(quote_id)
+        assert quote.state == MintQuoteState.paid
+
+    with monkeypatch.context() as m:
+        m.setattr(ledger.events, "submit", record_submit)
+        promises = await ledger.mint_batch(req)
+
+    assert len(promises) == len(outputs)
+    assert submitted_states == [
+        (mint_quote1.quote, MintQuoteState.issued),
+        (mint_quote2.quote, MintQuoteState.issued),
+    ]
+    assert (await ledger.crud.get_balance(db=ledger.db, keyset=ledger.keyset))[
+        0
+    ] == balance_before + 96
+
+    secrets2, rs2, _ = await wallet.generate_secrets_from_to(10002, 10003)
+    outputs2, rs2 = wallet._construct_outputs([64, 32], secrets2, rs2)
     req2 = PostMintBatchRequest(
         quotes=[mint_quote1.quote, mint_quote2.quote],
         quote_amounts=[64, 32],
         outputs=outputs2,
-        signatures=[sig1_2, sig2_2],
+        signatures=[
+            nut20.sign_mint_quote(mint_quote1.quote, outputs2, mint_quote1.privkey),
+            nut20.sign_mint_quote(mint_quote2.quote, outputs2, mint_quote2.privkey),
+        ],
     )
 
-    with pytest.raises(Exception) as exc:
+    with pytest.raises(QuoteAlreadyIssuedError):
         await ledger.mint_batch(req2)
-    assert "mint quote already pending" in str(exc.value)
+
+
+@pytest.mark.asyncio
+async def test_ledger_mint_batch_failed_commit_does_not_misattribute_other_batches(
+    ledger: Ledger, wallet: Wallet, monkeypatch
+):
+    """A rolled-back batch commit does not treat overlapping batches as its own committed result."""
+    await wallet.load_mint()
+    q1 = await wallet.request_mint(64)
+    q2 = await wallet.request_mint(32)
+    q3 = await wallet.request_mint(32)
+    q4 = await wallet.request_mint(16)
+    for q in (q1, q2, q3, q4):
+        await pay_if_regtest(q.request)
+        assert (await ledger.get_mint_quote(q.quote)).state == MintQuoteState.paid
+        assert q.privkey
+
+    secrets_a, rs_a, _ = await wallet.generate_secrets_from_to(10100, 10101)
+    outputs_a, _ = wallet._construct_outputs([64, 32], secrets_a, rs_a)
+    secrets_b, rs_b, _ = await wallet.generate_secrets_from_to(10102, 10103)
+    outputs_b, _ = wallet._construct_outputs([16, 32], secrets_b, rs_b)
+
+    req_failed = PostMintBatchRequest(
+        quotes=[q1.quote, q2.quote],
+        quote_amounts=[64, 32],
+        outputs=outputs_a,
+        signatures=[
+            nut20.sign_mint_quote(q1.quote, outputs_a, q1.privkey),
+            nut20.sign_mint_quote(q2.quote, outputs_a, q2.privkey),
+        ],
+    )
+    req_other_1 = PostMintBatchRequest(
+        quotes=[q1.quote, q3.quote],
+        quote_amounts=[64, 32],
+        outputs=outputs_a,
+        signatures=[
+            nut20.sign_mint_quote(q1.quote, outputs_a, q1.privkey),
+            nut20.sign_mint_quote(q3.quote, outputs_a, q3.privkey),
+        ],
+    )
+    req_other_2 = PostMintBatchRequest(
+        quotes=[q4.quote, q2.quote],
+        quote_amounts=[16, 32],
+        outputs=outputs_b,
+        signatures=[
+            nut20.sign_mint_quote(q4.quote, outputs_b, q4.privkey),
+            nut20.sign_mint_quote(q2.quote, outputs_b, q2.privkey),
+        ],
+    )
+
+    submitted_states = []
+    original_submit = ledger.events.submit
+    original_get_connection = ledger.db.get_connection
+    intercepted = False
+
+    async def record_submit(event):
+        if getattr(event, "quote", None) in {q1.quote, q2.quote}:
+            submitted_states.append((event.quote, event.state))
+        await original_submit(event)
+
+    @asynccontextmanager
+    async def rollback_then_interleave(conn=None, locks=None):
+        nonlocal intercepted
+        if conn is None and locks and not intercepted:
+            intercepted = True
+            try:
+                async with original_get_connection(conn, locks=locks) as active_conn:
+                    yield active_conn
+                    raise RuntimeError("rolled back batch commit")
+            except RuntimeError:
+                await ledger.mint_batch(req_other_1)
+                await ledger.mint_batch(req_other_2)
+                raise
+            return
+        async with original_get_connection(conn, locks=locks) as active_conn:
+            yield active_conn
+
+    with monkeypatch.context() as m:
+        m.setattr(ledger.events, "submit", record_submit)
+        m.setattr(ledger.db, "get_connection", rollback_then_interleave)
+        with pytest.raises(RuntimeError, match="rolled back batch commit"):
+            await ledger.mint_batch(req_failed)
+
+    assert submitted_states == [
+        (q1.quote, MintQuoteState.issued),
+        (q2.quote, MintQuoteState.issued),
+    ]
+
+
+@pytest.mark.asyncio
+async def test_ledger_mint_batch_lost_commit_ack_recovers_issued_result(
+    ledger: Ledger, wallet: Wallet, monkeypatch
+):
+    """A batch mint whose commit succeeded before a lost acknowledgement recovers its promises after the accounting queue has been flushed."""
+    await wallet.load_mint()
+    q1 = await wallet.request_mint(64)
+    q2 = await wallet.request_mint(32)
+    for q in (q1, q2):
+        await pay_if_regtest(q.request)
+        assert (await ledger.get_mint_quote(q.quote)).state == MintQuoteState.paid
+        assert q.privkey
+
+    secrets, rs, _ = await wallet.generate_secrets_from_to(10110, 10111)
+    outputs, _ = wallet._construct_outputs([64, 32], secrets, rs)
+    req = PostMintBatchRequest(
+        quotes=[q1.quote, q2.quote],
+        quote_amounts=[64, 32],
+        outputs=outputs,
+        signatures=[
+            nut20.sign_mint_quote(q1.quote, outputs, q1.privkey),
+            nut20.sign_mint_quote(q2.quote, outputs, q2.privkey),
+        ],
+    )
+
+    submitted_states = []
+    original_submit = ledger.events.submit
+    original_get_connection = ledger.db.get_connection
+    dropped_once = False
+
+    async def record_submit(event):
+        if getattr(event, "quote", None) in {q1.quote, q2.quote}:
+            submitted_states.append((event.quote, event.state))
+        await original_submit(event)
+
+    @asynccontextmanager
+    async def drop_after_commit(conn=None, locks=None):
+        nonlocal dropped_once
+        async with original_get_connection(conn, locks=locks) as active_conn:
+            yield active_conn
+        if conn is None and locks and not dropped_once:
+            dropped_once = True
+            assert await ledger.crud.flush_keyset_accounting(db=ledger.db) > 0
+            raise RuntimeError("lost batch commit acknowledgement")
+
+    with monkeypatch.context() as m:
+        m.setattr(ledger.events, "submit", record_submit)
+        m.setattr(ledger.db, "get_connection", drop_after_commit)
+        promises = await ledger.mint_batch(req)
+
+    assert dropped_once
+    assert [p.amount for p in promises] == [64, 32]
+    assert submitted_states == [
+        (q1.quote, MintQuoteState.issued),
+        (q2.quote, MintQuoteState.issued),
+    ]
 
 
 @pytest.mark.asyncio
@@ -411,10 +595,6 @@ async def test_ledger_mint_batch_missing_signature_for_locked_quote(
 @pytest.mark.asyncio
 async def test_ledger_mint_batch_invalid_signature(ledger: Ledger, wallet: Wallet):
     """Wrong signature for locked quote should fail."""
-    import os
-
-    from cashu.core.crypto.secp import PrivateKey
-
     await wallet.load_mint()
     mint_quote1 = await wallet.request_mint(64)
     await pay_if_regtest(mint_quote1.request)
