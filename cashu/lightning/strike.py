@@ -25,6 +25,16 @@ from .base import (
 USDT = "USDT"
 
 
+def _response_error(response: httpx.Response, exc: httpx.HTTPStatusError) -> str:
+    try:
+        data = response.json()
+    except ValueError:
+        return response.text or str(exc)
+    if isinstance(data, dict) and "detail" in data:
+        return str(data["detail"])
+    return response.text or str(exc)
+
+
 class StrikeAmount(BaseModel):
     amount: str
     currency: str
@@ -223,8 +233,10 @@ class StrikeWallet(LightningBackend):
             r.raise_for_status()
         except httpx.RequestError as exc:
             return InvoiceResponse(ok=False, error_message=str(exc))
-        except Exception:
-            return InvoiceResponse(ok=False, error_message=r.json()["detail"])
+        except httpx.HTTPStatusError as exc:
+            return InvoiceResponse(
+                ok=False, error_message=_response_error(exc.response, exc)
+            )
 
         invoice = StrikeCreateInvoiceResponse.model_validate(r.json())
 
@@ -236,8 +248,10 @@ class StrikeWallet(LightningBackend):
             r2.raise_for_status()
         except httpx.RequestError as exc:
             return InvoiceResponse(ok=False, error_message=str(exc))
-        except Exception:
-            return InvoiceResponse(ok=False, error_message=r.json()["detail"])
+        except httpx.HTTPStatusError as exc:
+            return InvoiceResponse(
+                ok=False, error_message=_response_error(exc.response, exc)
+            )
 
         quote = InvoiceQuoteResponse.model_validate(r2.json())
         return InvoiceResponse(
