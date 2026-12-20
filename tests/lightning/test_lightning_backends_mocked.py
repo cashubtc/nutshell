@@ -155,6 +155,49 @@ async def test_strike_pay_invoice_http_error_returns_failed():
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("quote_response", "expected_error"),
+    [
+        (_response(400, {"detail": "quote failed"}), "quote failed"),
+        (_response(503, text="backend unavailable"), "backend unavailable"),
+    ],
+)
+async def test_strike_create_invoice_quote_error_reads_quote_response(
+    quote_response, expected_error
+):
+    wallet = object.__new__(StrikeWallet)
+    wallet.unit = Unit.sat
+    wallet.endpoint = "https://strike.test"
+    wallet.currency = "BTC"
+
+    responses = iter(
+        [
+            _response(
+                200,
+                {
+                    "invoiceId": "inv-1",
+                    "amount": {"amount": "0.00001", "currency": "BTC"},
+                    "state": "UNPAID",
+                    "description": "test",
+                },
+            ),
+            quote_response,
+        ]
+    )
+
+    class Client:
+        async def post(self, url, json=None):
+            return next(responses)
+
+    cast(Any, wallet).client = Client()
+
+    result = await wallet.create_invoice(Amount(Unit.sat, 1000))
+
+    assert result.ok is False
+    assert result.error_message == expected_error
+
+
+@pytest.mark.asyncio
 async def test_strike_get_payment_status_404_returns_not_found():
     wallet = object.__new__(StrikeWallet)
     wallet.unit = Unit.sat
