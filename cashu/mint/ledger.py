@@ -48,6 +48,7 @@ from ..core.errors import (
     QuoteSignatureInvalidError,
     TransactionAmountExceedsLimitError,
     TransactionError,
+    TransactionNotBalancedError,
 )
 from ..core.helpers import sum_proofs
 from ..core.models import (
@@ -1560,11 +1561,11 @@ class Ledger(
         # we need the fees specifically for lightning to return the overpaid fees
         fee_reserve_provided = total_provided - melt_quote.amount - input_fees
         if total_provided < total_needed:
-            raise TransactionError(
+            raise TransactionNotBalancedError(
                 f"not enough inputs provided for melt. Provided: {total_provided}, needed: {total_needed}"
             )
         if fee_reserve_provided < melt_quote.fee_reserve:
-            raise TransactionError(
+            raise TransactionNotBalancedError(
                 f"not enough fee reserve provided for melt. Provided fee reserve: {fee_reserve_provided}, needed: {melt_quote.fee_reserve}"
             )
 

@@ -28,6 +28,7 @@ from ..core.errors import (
     TransactionDuplicateOutputsError,
     TransactionError,
     TransactionMultipleUnitsError,
+    TransactionNotBalancedError,
     TransactionUnitMismatchError,
     UnitNotSupportedError,
     WitnessTooLongError,
@@ -315,7 +316,7 @@ class LedgerVerification(
         input_amount = sum([p.amount for p in inputs])
         output_amount = sum([o.amount for o in outputs])
         if not input_amount >= output_amount:
-            raise TransactionError(
+            raise TransactionNotBalancedError(
                 f"input amounts ({input_amount}) less than output amounts ({output_amount})."
             )
 
@@ -421,7 +422,7 @@ class LedgerVerification(
         fees_inputs = self.get_fees_for_proofs(proofs)
         sum_outputs = sum(self._verify_amount(p.amount) for p in outs)
         if not sum_outputs + fees_inputs - sum_inputs == 0:
-            raise TransactionError(
+            raise TransactionNotBalancedError(
                 f"inputs ({sum_inputs}) - fees ({fees_inputs}) vs outputs ({sum_outputs}) are not balanced."
             )
 
