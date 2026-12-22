@@ -13,6 +13,7 @@ from cashu.core.errors import (
     QuotePendingError,
     TransactionDuplicateOutputsError,
     TransactionError,
+    TransactionNotBalancedError,
 )
 from cashu.core.helpers import sum_proofs
 from cashu.core.models import PostMeltQuoteRequest, PostMintQuoteRequest
@@ -571,10 +572,13 @@ async def test_melt_with_less_inputs_than_invoice(wallet1: Wallet, ledger: Ledge
     assert melt_quote.amount + melt_quote.fee_reserve > sum_proofs(wallet1.proofs)
 
     # try to pay with not enough inputs
-    await assert_err(
-        ledger.melt(proofs=wallet1.proofs, quote=melt_quote.quote, outputs=outputs),
-        "not enough inputs provided for melt",
-    )
+    with pytest.raises(
+        TransactionNotBalancedError, match="not enough inputs provided for melt"
+    ) as exc_info:
+        await ledger.melt(
+            proofs=wallet1.proofs, quote=melt_quote.quote, outputs=outputs
+        )
+    assert exc_info.value.code == 11005
 
 
 @pytest.mark.asyncio

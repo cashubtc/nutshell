@@ -33,6 +33,7 @@ from cashu.core.errors import (
     TransactionDuplicateOutputsError,
     TransactionError,
     TransactionMultipleUnitsError,
+    TransactionNotBalancedError,
     TransactionUnitMismatchError,
     UnitNotSupportedError,
     WitnessTooLongError,
@@ -238,8 +239,11 @@ def test_verify_no_duplicate_outputs(ledger: Ledger):
 def test_verify_input_output_amounts_rejects_outputs_exceed_inputs(ledger: Ledger):
     p = Proof(id=ledger.keyset.id, amount=4, secret="s", C="02" + "cc" * 32)
     outs = [_blinded_output(ledger, amount=8, label="big")]
-    with pytest.raises(TransactionError, match="less than output amounts"):
+    with pytest.raises(
+        TransactionNotBalancedError, match="less than output amounts"
+    ) as exc_info:
         ledger._verify_input_output_amounts([p], outs)
+    assert exc_info.value.code == 11005
 
 
 def test_verify_input_output_amounts_accepts_equal_or_greater(ledger: Ledger):
@@ -365,8 +369,9 @@ def test_verify_equation_balanced_rejects_unbalanced(ledger: Ledger):
     kid = ledger.keyset.id
     proofs = [Proof(id=kid, amount=8, secret="a", C="02" + "1b" * 32)]
     outs = [_blinded_output(ledger, amount=1, label="tiny")]
-    with pytest.raises(TransactionError, match="not balanced"):
+    with pytest.raises(TransactionNotBalancedError, match="not balanced") as exc_info:
         ledger._verify_equation_balanced(proofs, outs)
+    assert exc_info.value.code == 11005
 
 
 # ---------------------------------------------------------------------------
