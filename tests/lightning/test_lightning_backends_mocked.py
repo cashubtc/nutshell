@@ -347,6 +347,20 @@ async def test_clnrest_get_payment_status_not_found():
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("unit, expected", [(Unit.sat, 2), (Unit.msat, 2250)])
+async def test_clnrest_status_reports_balance_in_wallet_unit(unit, expected):
+    wallet = object.__new__(CLNRestWallet)
+    wallet.unit = unit
+    channels = [{"our_amount_msat": 1500}, {"our_amount_msat": 750}]
+    wallet.client = AsyncMock()
+    wallet.client.post.return_value = _response(200, {"channels": channels})
+
+    status = await wallet.status()
+
+    assert status.balance == Amount(unit, expected)
+
+
+@pytest.mark.asyncio
 async def test_clnrest_status_handles_no_data():
     wallet = object.__new__(CLNRestWallet)
     wallet.unit = Unit.sat
