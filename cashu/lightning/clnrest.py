@@ -140,7 +140,7 @@ class CLNRestWallet(LightningBackend):
         if len(data) == 0:
             return StatusResponse(error_message="no data", balance=Amount(self.unit, 0))
         balance_msat = int(sum([c["our_amount_msat"] for c in data["channels"]]))
-        return StatusResponse(balance=Amount(self.unit, balance_msat // 1000))
+        return StatusResponse(balance=Amount(Unit.msat, balance_msat).to(self.unit))
 
     async def create_invoice(
         self,
