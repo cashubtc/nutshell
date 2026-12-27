@@ -2387,3 +2387,29 @@ async def test_melt_lease_across_ledger_startup(
         payment.cancel()
         await asyncio.gather(payment, return_exceptions=True)
         await second.shutdown_ledger()
+
+
+@pytest.mark.asyncio
+@pytest.mark.skipif(is_regtest, reason="only fake wallet")
+async def test_melt_failed_with_not_found_status_finalizes_unpaid(
+    wallet: Wallet, ledger: Ledger, monkeypatch: pytest.MonkeyPatch
+):
+    await wallet.load_mint()
+    await wallet.mint(64)
+    proofs = wallet.proofs
+    quote_id = (
+        await ledger.melt_quote(
+            PostMeltQuoteRequest(unit="sat", request=get_fake_invoice(62))
+        )
+    ).quote
+
+    monkeypatch.setattr(settings, "fakewallet_pay_invoice_state", "FAILED")
+    monkeypatch.setattr(settings, "fakewallet_payment_state", "NOT_FOUND")
+
+    with pytest.raises(LightningPaymentFailedError):
+        await ledger.melt(proofs=proofs, quote=quote_id)
+
+    quote = await ledger.get_melt_quote(quote_id)
+    assert quote.unpaid and not quote.locked
+    states = await ledger.db_read.get_proofs_states([p.Y for p in proofs])
+    assert all(state.unspent for state in states)

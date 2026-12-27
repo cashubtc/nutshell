@@ -1719,7 +1719,16 @@ class Ledger(
                 )
                 if melt_quote.paid:
                     return PostMeltQuoteResponse.from_melt_quote(melt_quote)
-                if status.failed and melt_quote.unpaid:
+                if status.not_found and not melt_quote.payment_uncertain:
+                    logger.debug(
+                        f"Payment returned FAILED and status is NOT_FOUND for {melt_quote.checking_id}; setting quote {melt_quote.quote} as unpaid"
+                    )
+                    melt_quote = await self._finalize_melt_failed(
+                        melt_quote.quote,
+                        expected_attempt=melt_quote.attempt,
+                        lock_token=melt_quote.melt_lock,
+                    )
+                if (status.failed or status.not_found) and melt_quote.unpaid:
                     if status.error_message:
                         logger.error(f"Status check error: {status.error_message}")
                     raise LightningPaymentFailedError(
