@@ -5,6 +5,7 @@ from types import SimpleNamespace
 from typing import Any, cast
 from unittest.mock import AsyncMock
 
+import breez_sdk_spark as breez
 import grpc
 import httpx
 import pytest
@@ -22,6 +23,7 @@ from cashu.core.models import (
     PostMeltRequestOptions,
 )
 from cashu.core.settings import settings
+from cashu.lightning import sparkl2
 from cashu.lightning.base import PaymentResult, PaymentStatusResult, Unsupported
 from cashu.lightning.clnrest import (
     CLN_PAYMENT_STATUS_COMPLETE,
@@ -35,6 +37,7 @@ from cashu.lightning.lnd_grpc.lnd_grpc import (
     LndRPCWallet,
 )
 from cashu.lightning.lndrest import LndRestWallet
+from cashu.lightning.sparkl2 import SparkL2Wallet
 from cashu.lightning.strike import StrikeWallet
 from cashu.mint import migrations as migrations_mint
 from cashu.mint.ledger import Ledger
@@ -752,10 +755,6 @@ async def test_lndrest_get_payment_quote_uses_mpp_amount(monkeypatch):
 @pytest.mark.parametrize("operation", ["pay", "status"])
 @pytest.mark.parametrize("unit", [Unit.sat, Unit.msat])
 async def test_spark_returns_payment_fees_in_wallet_unit(operation, unit):
-    import breez_sdk_spark as breez
-
-    from cashu.lightning.sparkl2 import SparkL2Wallet
-
     wallet = SparkL2Wallet(unit=unit)
     sdk = AsyncMock()
     wallet.sdk = sdk
@@ -794,10 +793,6 @@ async def test_spark_returns_payment_fees_in_wallet_unit(operation, unit):
 @pytest.mark.asyncio
 @pytest.mark.parametrize("operation", ["quote", "pay"])
 async def test_spark_wraps_invoice_in_sdk_payment_request(operation):
-    from breez_sdk_spark import PaymentRequest
-
-    from cashu.lightning.sparkl2 import SparkL2Wallet
-
     wallet = SparkL2Wallet(unit=Unit.sat)
     sdk = AsyncMock()
     sdk.prepare_send_payment.side_effect = RuntimeError("stop after preparation")
@@ -815,9 +810,35 @@ async def test_spark_wraps_invoice_in_sdk_payment_request(operation):
 
     sdk.prepare_send_payment.assert_awaited_once()
     request = sdk.prepare_send_payment.call_args.args[0]
-    assert isinstance(request.payment_request, PaymentRequest.INPUT)
+    assert isinstance(request.payment_request, breez.PaymentRequest.INPUT)
     assert request.payment_request.input == invoice
     sdk.send_payment.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_spark_create_invoice_builds_bolt11_receive_request(monkeypatch):
+    wallet = SparkL2Wallet(unit=Unit.sat)
+    sdk = AsyncMock()
+    sdk.receive_payment.return_value = SimpleNamespace(payment_request="lnbcrt1test")
+    wallet.sdk = sdk
+    monkeypatch.setattr(
+        "cashu.lightning.sparkl2.bolt11.decode",
+        lambda invoice: SimpleNamespace(amount_msat=2000, payment_hash="11" * 32),
+    )
+
+    result = await wallet.create_invoice(Amount(Unit.sat, 2), memo="spark memo")
+
+    assert result.ok
+    assert result.checking_id == "11" * 32
+    assert result.payment_request == "lnbcrt1test"
+    assert result.amount == Amount(Unit.sat, 2)
+    sdk.receive_payment.assert_awaited_once()
+    request = sdk.receive_payment.call_args.args[0]
+    assert isinstance(request, breez.ReceivePaymentRequest)
+    assert isinstance(request.payment_method, breez.ReceivePaymentMethod.BOLT11_INVOICE)
+    assert request.payment_method.description == "spark memo"
+    assert request.payment_method.amount_sats == 2
+    assert request.payment_method.receiver_identity_public_key is None
 
 
 @pytest.mark.asyncio
@@ -825,10 +846,6 @@ async def test_spark_wraps_invoice_in_sdk_payment_request(operation):
 async def test_spark_prefer_spark_setting_reaches_send_options(
     monkeypatch, prefer_spark
 ):
-    import breez_sdk_spark as breez
-
-    from cashu.lightning.sparkl2 import SparkL2Wallet
-
     monkeypatch.setattr(settings, "mint_spark_prefer_spark", prefer_spark)
     wallet = SparkL2Wallet(unit=Unit.sat)
     sdk = AsyncMock()
@@ -861,8 +878,6 @@ async def test_spark_prefer_spark_setting_reaches_send_options(
 
 
 def _spark_lightning_payment(status, preimage=None, payment_hash="a" * 64):
-    import breez_sdk_spark as breez
-
     return breez.Payment(
         id="sdk-payment-uuid",
         payment_type=breez.PaymentType.SEND,
@@ -897,10 +912,6 @@ def _spark_lightning_payment(status, preimage=None, payment_hash="a" * 64):
 @pytest.mark.asyncio
 @pytest.mark.parametrize("operation", ["pay", "status"])
 async def test_spark_completed_transfer_waits_for_lightning_preimage(operation):
-    import breez_sdk_spark as breez
-
-    from cashu.lightning.sparkl2 import SparkL2Wallet
-
     wallet = SparkL2Wallet(Unit.sat)
     sdk = AsyncMock()
     wallet.sdk = sdk
@@ -934,10 +945,6 @@ async def test_spark_completed_transfer_waits_for_lightning_preimage(operation):
 @pytest.mark.parametrize("unit", [Unit.sat, Unit.msat])
 @pytest.mark.parametrize("state", ["PENDING", "FAILED", "COMPLETED"])
 async def test_spark_checks_payment_by_id_after_reconnecting(unit, state):
-    import breez_sdk_spark as breez
-
-    from cashu.lightning.sparkl2 import SparkL2Wallet
-
     wallet = SparkL2Wallet(unit)
     sdk = AsyncMock()
     wallet.sdk = sdk
@@ -969,10 +976,6 @@ async def test_spark_checks_payment_by_id_after_reconnecting(unit, state):
 
 @pytest.mark.asyncio
 async def test_spark_payment_identifier_derivation():
-    import breez_sdk_spark as breez
-
-    from cashu.lightning.sparkl2 import SparkL2Wallet
-
     wallet = SparkL2Wallet(Unit.sat)
     sdk = AsyncMock()
     wallet.sdk = sdk
@@ -1022,10 +1025,6 @@ async def test_spark_payment_identifier_derivation():
 async def test_spark_melt_lifecycle_reconciliation(
     spark_ledger: Ledger, monkeypatch, recovery, final_state
 ):
-    import breez_sdk_spark as breez
-
-    from cashu.lightning.sparkl2 import SparkL2Wallet
-
     ledger = spark_ledger
     monkeypatch.setattr(settings, "fakewallet_delay_incoming_payment", 0)
     invoice = await FakeWallet(Unit.sat).create_invoice(Amount(Unit.sat, 64))
@@ -1215,8 +1214,6 @@ async def test_lndgrpc_get_payment_quote_sets_rpc_deadline(monkeypatch):
 
 @pytest.mark.asyncio
 async def test_spark_pay_invoice_rejects_non_bolt11():
-    from cashu.lightning.sparkl2 import SparkL2Wallet
-
     wallet = object.__new__(SparkL2Wallet)
     wallet.unit = Unit.sat
 
@@ -1245,8 +1242,6 @@ async def test_spark_pay_invoice_rejects_non_bolt11():
 
 @pytest.mark.asyncio
 async def test_spark_pay_invoice_prepare_error_is_failed(monkeypatch):
-    from cashu.lightning import sparkl2
-
     wallet = object.__new__(sparkl2.SparkL2Wallet)
     wallet.unit = Unit.sat
 
@@ -1273,8 +1268,6 @@ async def test_spark_pay_invoice_prepare_error_is_failed(monkeypatch):
 
 @pytest.mark.asyncio
 async def test_spark_pay_invoice_send_error_is_unknown(monkeypatch):
-    from cashu.lightning import sparkl2
-
     wallet = object.__new__(sparkl2.SparkL2Wallet)
     wallet.unit = Unit.sat
     wallet.prefer_spark_over_lightning = True
@@ -1334,8 +1327,6 @@ async def test_spark_pay_invoice_send_error_is_unknown(monkeypatch):
 
 @pytest.mark.asyncio
 async def test_spark_get_invoice_status_not_found(monkeypatch):
-    from cashu.lightning import sparkl2
-
     wallet = object.__new__(sparkl2.SparkL2Wallet)
     wallet.unit = Unit.sat
 
@@ -1362,8 +1353,6 @@ async def test_spark_get_invoice_status_not_found(monkeypatch):
 
 @pytest.mark.asyncio
 async def test_spark_get_payment_status_not_found(monkeypatch):
-    from cashu.lightning import sparkl2
-
     wallet = object.__new__(sparkl2.SparkL2Wallet)
     wallet.unit = Unit.sat
 
@@ -1390,8 +1379,6 @@ async def test_spark_get_payment_status_not_found(monkeypatch):
 
 @pytest.mark.asyncio
 async def test_spark_get_payment_status_maps_sdk_query_error_to_not_found(monkeypatch):
-    from cashu.lightning import sparkl2
-
     wallet = object.__new__(sparkl2.SparkL2Wallet)
     wallet.unit = Unit.sat
 
@@ -1420,8 +1407,6 @@ async def test_spark_get_payment_status_maps_sdk_query_error_to_not_found(monkey
 
 @pytest.mark.asyncio
 async def test_spark_get_payment_quote_rejects_non_bolt11():
-    from cashu.lightning.sparkl2 import SparkL2Wallet
-
     wallet = object.__new__(SparkL2Wallet)
     wallet.unit = Unit.sat
 
@@ -1684,8 +1669,6 @@ async def test_lndrpc_payment_status_errors(monkeypatch, code, expected):
     ],
 )
 async def test_spark_payment_status_contract(monkeypatch, sdk_status, expected):
-    from cashu.lightning import sparkl2
-
     wallet = object.__new__(sparkl2.SparkL2Wallet)
     wallet.unit = Unit.sat
 
@@ -1718,8 +1701,6 @@ async def test_spark_payment_status_contract(monkeypatch, sdk_status, expected):
 
 @pytest.mark.asyncio
 async def test_spark_payment_status_exception_is_error(monkeypatch):
-    from cashu.lightning import sparkl2
-
     wallet = object.__new__(sparkl2.SparkL2Wallet)
     wallet.unit = Unit.sat
 
