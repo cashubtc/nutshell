@@ -14,6 +14,7 @@ import cashu.lightning.lnd_grpc.protos.lightning_pb2 as lnrpc
 from cashu.core.base import Amount, MeltQuote, MeltQuoteState, Method, Proof, Unit
 from cashu.core.crypto.b_dhke import hash_to_curve
 from cashu.core.db import Database
+from cashu.core.errors import LightningPaymentFailedError
 from cashu.core.helpers import fee_reserve
 from cashu.core.migrations import migrate_databases
 from cashu.core.models import (
@@ -460,6 +461,340 @@ async def test_cln_get_payment_status_aggregates_all_pay_attempts(
     assert status.result == expected_result
     assert (status.fee.amount if status.fee else None) == expected_fee
     assert status.preimage == expected_preimage
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "status_code, code",
+    [
+        (500, 205),
+        (500, 206),
+        (500, 207),
+        (500, 210),
+        (500, 215),
+        (500, 220),
+        (400, -32700),
+        (403, 1501),
+    ],
+)
+async def test_clnrest_pre_dispatch_xpay_failure_reports_failed_when_listpays_empty(
+    monkeypatch, status_code, code
+):
+    wallet = object.__new__(CLNRestWallet)
+    wallet.unit = Unit.sat
+    wallet.supports_mpp = True
+    listpays_response = _response(200, {"pays": []})
+
+    class Client:
+        async def post(self, url, data=None, timeout=None):
+            if url == "/v1/xpay":
+                return _response(
+                    status_code,
+                    {
+                        "code": code,
+                        "message": "Failed: There is no connection between source and destination at all",
+                    },
+                )
+            if url == "/v1/listpays":
+                return listpays_response
+            raise AssertionError(f"Unexpected url: {url}")
+
+    cast(Any, wallet).client = Client()
+    monkeypatch.setattr(
+        "cashu.lightning.clnrest.decode",
+        lambda request: SimpleNamespace(amount_msat=1000, payment_hash="hash"),
+    )
+
+    before = await wallet.get_payment_status("hash")
+    assert before.result == PaymentStatusResult.NOT_FOUND
+
+    payment = await wallet.pay_invoice(
+        _quote("lnbc1fake", amount=1), fee_limit_msat=100
+    )
+    assert payment.result == PaymentResult.FAILED
+    assert (
+        payment.error_message
+        == "Failed: There is no connection between source and destination at all"
+    )
+
+    # Consumes the recorded pre-dispatch failure so it does not linger across attempts.
+    status = await wallet.get_payment_status("hash")
+    assert status.result == PaymentStatusResult.FAILED
+    assert status.error_message == payment.error_message
+    after_consume = await wallet.get_payment_status("hash")
+    assert after_consume.result == PaymentStatusResult.NOT_FOUND
+
+    # Real listpays records always take precedence over cached pre-dispatch failures.
+    await wallet.pay_invoice(_quote("lnbc1fake", amount=1), fee_limit_msat=100)
+    listpays_response = _response(
+        200,
+        {
+            "pays": [
+                {
+                    "status": CLN_PAYMENT_STATUS_COMPLETE,
+                    "amount_sent_msat": 1000,
+                    "amount_msat": 1000,
+                    "preimage": "preimage",
+                }
+            ]
+        },
+    )
+    settled = await wallet.get_payment_status("hash")
+    assert settled.result == PaymentStatusResult.SETTLED
+    assert settled.preimage == "preimage"
+
+    listpays_response = _response(200, {"pays": []})
+    after_clear = await wallet.get_payment_status("hash")
+    assert after_clear.result == PaymentStatusResult.NOT_FOUND
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("code", [203, 209])
+async def test_clnrest_post_dispatch_xpay_error_defers_to_listpays(monkeypatch, code):
+    wallet = object.__new__(CLNRestWallet)
+    wallet.unit = Unit.sat
+    wallet.supports_mpp = True
+    listpays_response = _response(200, {"pays": []})
+
+    class Client:
+        async def post(self, url, data=None, timeout=None):
+            if url == "/v1/xpay":
+                return _response(
+                    500, {"code": code, "message": "Failed after attempts"}
+                )
+            if url == "/v1/listpays":
+                return listpays_response
+            raise AssertionError(f"Unexpected url: {url}")
+
+    cast(Any, wallet).client = Client()
+    monkeypatch.setattr(
+        "cashu.lightning.clnrest.decode",
+        lambda request: SimpleNamespace(amount_msat=1000, payment_hash="hash"),
+    )
+
+    payment = await wallet.pay_invoice(
+        _quote("lnbc1fake", amount=1), fee_limit_msat=100
+    )
+    assert payment.result == PaymentResult.FAILED
+    assert (
+        await wallet.get_payment_status("hash")
+    ).result == PaymentStatusResult.NOT_FOUND
+
+    listpays_response = _response(
+        200, {"pays": [{"status": CLN_PAYMENT_STATUS_FAILED}]}
+    )
+    assert (
+        await wallet.get_payment_status("hash")
+    ).result == PaymentStatusResult.FAILED
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "xpay_response",
+    [
+        _response(500, {"code": -1, "message": "internal error"}),
+        _response(500, {"code": -3, "message": "plugin error"}),
+        _response(500, {"code": -4, "message": "plugin terminated"}),
+        _response(500, {"code": -5, "message": "lightningd shutting down"}),
+        _response(500, {"code": 200, "message": "payment in progress"}),
+        _response(500, {"code": 219, "message": "Already paid"}),
+        _response(500, {"code": 999, "message": "unknown error"}),
+        _response(500, {"code": "205", "message": "non-int code"}),
+        _response(500, {"code": True, "message": "bool code"}),
+        _response(500, {"message": "Bad Gateway"}),
+        _response(502, text="Bad Gateway"),
+        _response(504, text="Gateway Timeout"),
+    ],
+)
+async def test_clnrest_ambiguous_xpay_error_returns_error_and_clears_prior_cache(
+    monkeypatch, xpay_response
+):
+    wallet = object.__new__(CLNRestWallet)
+    wallet.unit = Unit.sat
+    wallet.supports_mpp = True
+    responses = [
+        _response(500, {"code": 205, "message": "Failed: no route"}),
+        xpay_response,
+    ]
+
+    class Client:
+        async def post(self, url, data=None, timeout=None):
+            if url == "/v1/xpay":
+                return responses.pop(0)
+            if url == "/v1/listpays":
+                return _response(200, {"pays": []})
+            raise AssertionError(f"Unexpected url: {url}")
+
+    cast(Any, wallet).client = Client()
+    monkeypatch.setattr(
+        "cashu.lightning.clnrest.decode",
+        lambda request: SimpleNamespace(amount_msat=1000, payment_hash="hash"),
+    )
+
+    first = await wallet.pay_invoice(_quote("lnbc1fake", amount=1), fee_limit_msat=100)
+    assert first.result == PaymentResult.FAILED
+
+    # Retrying clears the unconsumed prior pre-dispatch failure and reports ERROR.
+    second = await wallet.pay_invoice(_quote("lnbc1fake", amount=1), fee_limit_msat=100)
+    assert second.result == PaymentResult.ERROR
+    status = await wallet.get_payment_status("hash")
+    assert status.result == PaymentStatusResult.NOT_FOUND
+
+
+@pytest.mark.asyncio
+async def test_clnrest_local_pre_dispatch_rejection_reports_failed_when_listpays_empty(
+    monkeypatch,
+):
+    wallet = object.__new__(CLNRestWallet)
+    wallet.unit = Unit.sat
+    wallet.supports_mpp = False
+
+    class Client:
+        async def post(self, url, data=None, timeout=None):
+            if url == "/v1/listpays":
+                return _response(200, {"pays": []})
+            raise AssertionError(f"Unexpected url: {url}")
+
+    cast(Any, wallet).client = Client()
+    monkeypatch.setattr(
+        "cashu.lightning.clnrest.decode",
+        lambda request: SimpleNamespace(amount_msat=1500, payment_hash="hash"),
+    )
+
+    payment = await wallet.pay_invoice(
+        _quote("lnbc1fake", amount=2), fee_limit_msat=100
+    )
+    assert payment.result == PaymentResult.FAILED
+    assert payment.error_message == "mint does not support MPP"
+
+    status = await wallet.get_payment_status("hash")
+    assert status.result == PaymentStatusResult.FAILED
+    assert status.error_message == "mint does not support MPP"
+    assert (
+        await wallet.get_payment_status("hash")
+    ).result == PaymentStatusResult.NOT_FOUND
+
+
+@pytest.mark.asyncio
+async def test_clnrest_no_path_melt_releases_proofs(spark_ledger: Ledger, monkeypatch):
+    ledger = spark_ledger
+    monkeypatch.setattr(settings, "fakewallet_delay_incoming_payment", 0)
+    invoice = await FakeWallet(Unit.sat).create_invoice(Amount(Unit.sat, 64))
+    assert invoice.payment_request and invoice.checking_id
+
+    wallet = object.__new__(CLNRestWallet)
+    wallet.unit = Unit.sat
+    wallet.supports_mpp = True
+
+    class Client:
+        async def post(self, url, data=None, timeout=None):
+            if url == "/v1/xpay":
+                return _response(
+                    500,
+                    {
+                        "code": 205,
+                        "message": "Failed: There is no connection between source and destination at all",
+                    },
+                )
+            if url == "/v1/listpays":
+                return _response(200, {"pays": []})
+            raise AssertionError(f"Unexpected url: {url}")
+
+    cast(Any, wallet).client = Client()
+    monkeypatch.setitem(ledger.backends[Method.bolt11], Unit.sat, wallet)
+
+    quote = await ledger.melt_quote(
+        PostMeltQuoteRequest(unit="sat", request=invoice.payment_request)
+    )
+    proof = Proof(
+        id=ledger.keyset.id,
+        amount=128,
+        secret="clnrest-no-path-proof",
+        C=(hash_to_curve(b"clnrest-no-path-proof") * ledger.keyset.private_keys[128])
+        .format()
+        .hex(),
+    )
+    await ledger.crud.bump_keyset_balance(
+        db=ledger.db, keyset=ledger.keyset, amount=proof.amount
+    )
+
+    with pytest.raises(LightningPaymentFailedError):
+        await ledger.melt(proofs=[proof], quote=quote.quote)
+
+    resolved = await ledger.get_melt_quote(quote.quote)
+    assert resolved.unpaid
+    assert (await ledger.db_read.get_proofs_states([proof.Y]))[0].unspent
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "retry_response",
+    [
+        _response(502, text="Bad Gateway"),
+        _response(500, {"code": -1, "message": "internal error"}),
+    ],
+)
+async def test_clnrest_ambiguous_retry_with_prior_failed_listpays_keeps_quote_pending(
+    spark_ledger: Ledger, monkeypatch, retry_response
+):
+    ledger = spark_ledger
+    monkeypatch.setattr(settings, "fakewallet_delay_incoming_payment", 0)
+    invoice = await FakeWallet(Unit.sat).create_invoice(Amount(Unit.sat, 64))
+    assert invoice.payment_request and invoice.checking_id
+
+    wallet = object.__new__(CLNRestWallet)
+    wallet.unit = Unit.sat
+    wallet.supports_mpp = True
+    xpay_responses = [
+        _response(500, {"code": 203, "message": "Destination rejected invoice"}),
+        retry_response,
+    ]
+
+    class Client:
+        async def post(self, url, data=None, timeout=None):
+            if url == "/v1/xpay":
+                return xpay_responses.pop(0)
+            if url == "/v1/listpays":
+                return _response(200, {"pays": [{"status": CLN_PAYMENT_STATUS_FAILED}]})
+            raise AssertionError(f"Unexpected url: {url}")
+
+    cast(Any, wallet).client = Client()
+    monkeypatch.setitem(ledger.backends[Method.bolt11], Unit.sat, wallet)
+
+    quote = await ledger.melt_quote(
+        PostMeltQuoteRequest(unit="sat", request=invoice.payment_request)
+    )
+    proof = Proof(
+        id=ledger.keyset.id,
+        amount=128,
+        secret="clnrest-ambiguous-retry-proof",
+        C=(
+            hash_to_curve(b"clnrest-ambiguous-retry-proof")
+            * ledger.keyset.private_keys[128]
+        )
+        .format()
+        .hex(),
+    )
+    await ledger.crud.bump_keyset_balance(
+        db=ledger.db, keyset=ledger.keyset, amount=proof.amount
+    )
+
+    # Attempt 1 fails post-dispatch and leaves a failed record in listpays.
+    with pytest.raises(LightningPaymentFailedError):
+        await ledger.melt(proofs=[proof], quote=quote.quote)
+    assert (await ledger.get_melt_quote(quote.quote)).unpaid
+    assert (await ledger.db_read.get_proofs_states([proof.Y]))[0].unspent
+
+    # Attempt 2 hits an ambiguous error; payment_uncertain must stay True so the
+    # stale failed listpays row from Attempt 1 cannot release proofs.
+    retry_result = await ledger.melt(proofs=[proof], quote=quote.quote)
+    assert retry_result.state == MeltQuoteState.pending.value
+
+    await expire_melt_lease(ledger, quote.quote)
+    reconciled = await ledger.get_melt_quote(quote.quote)
+    assert reconciled.pending
+    assert reconciled.payment_uncertain
+    assert (await ledger.db_read.get_proofs_states([proof.Y]))[0].pending
 
 
 @pytest.mark.asyncio
