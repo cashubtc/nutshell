@@ -2,6 +2,7 @@ import asyncio
 import json
 import os
 import random
+from collections import OrderedDict
 from typing import AsyncGenerator, Dict, Optional
 
 import httpx
@@ -32,6 +33,39 @@ from .http import STREAM_READ_TIMEOUT, http_timeout
 CLN_PAYMENT_STATUS_COMPLETE = "complete"
 CLN_PAYMENT_STATUS_PENDING = "pending"
 CLN_PAYMENT_STATUS_FAILED = "failed"
+
+# CLN JSON-RPC error codes where xpay fails before dispatching an HTLC
+# (`injectpaymentonion` is never called, so `listpays` has no entry).
+# https://github.com/ElementsProject/lightning/blob/master/common/jsonrpc_errors.h
+CLN_PRE_DISPATCH_FAILURE_CODES = frozenset(
+    {
+        -32700,  # JSONRPC2_PARSE_ERROR
+        -32600,  # JSONRPC2_INVALID_REQUEST
+        -32601,  # JSONRPC2_METHOD_NOT_FOUND
+        -32602,  # JSONRPC2_INVALID_PARAMS
+        205,  # PAY_ROUTE_NOT_FOUND
+        206,  # PAY_ROUTE_TOO_EXPENSIVE
+        207,  # PAY_INVOICE_EXPIRED
+        210,  # PAY_STOPPED_RETRYING (askrene initial route deadline)
+        213,  # PAY_INVOICE_PREAPPROVAL_DECLINED
+        215,  # PAY_INSUFFICIENT_FUNDS
+        216,  # PAY_UNREACHABLE
+        217,  # PAY_USER_ERROR
+        220,  # PAY_DESTINATION_INSUFFICIENT_CAPACITY
+        1501,  # RUNE_NOT_AUTHORIZED
+        1502,  # RUNE_NOT_PERMITTED
+        1503,  # RUNE_BLACKLISTED
+    }
+)
+# CLN JSON-RPC error codes where xpay reports failure after dispatching an HTLC
+# (verified against `listpays` so pending/settled attempts still take precedence).
+CLN_POST_DISPATCH_FAILURE_CODES = frozenset(
+    {
+        203,  # PAY_DESTINATION_PERM_FAIL
+        209,  # PAY_UNSPECIFIED_ERROR
+    }
+)
+MAX_PRE_DISPATCH_FAILURES = 1024
 
 # https://docs.corelightning.org/reference/listpays
 PAYMENT_RESULT_MAP = {
@@ -93,6 +127,36 @@ class CLNRestWallet(LightningBackend):
         self.cert = settings.mint_clnrest_cert or False
         self.client = self._create_client()
         self.last_pay_index = 0
+        self._pre_dispatch_failures: OrderedDict[str, str] = OrderedDict()
+
+    def _record_pre_dispatch_failure(
+        self, checking_id: str, error_message: str
+    ) -> None:
+        cache: Optional[OrderedDict[str, str]] = getattr(
+            self, "_pre_dispatch_failures", None
+        )
+        if cache is None:
+            cache = OrderedDict()
+            self._pre_dispatch_failures = cache
+        cache[checking_id] = error_message
+        cache.move_to_end(checking_id)
+        while len(cache) > MAX_PRE_DISPATCH_FAILURES:
+            cache.popitem(last=False)
+
+    def _clear_pre_dispatch_failure(self, checking_id: str) -> None:
+        cache: Optional[OrderedDict[str, str]] = getattr(
+            self, "_pre_dispatch_failures", None
+        )
+        if cache is not None:
+            cache.pop(checking_id, None)
+
+    def _pop_pre_dispatch_failure(self, checking_id: str) -> Optional[str]:
+        cache: Optional[OrderedDict[str, str]] = getattr(
+            self, "_pre_dispatch_failures", None
+        )
+        if cache is None:
+            return None
+        return cache.pop(checking_id, None)
 
     def _create_client(self) -> httpx.AsyncClient:
         return httpx.AsyncClient(
@@ -204,13 +268,22 @@ class CLNRestWallet(LightningBackend):
         try:
             invoice = decode(quote.request)
         except Bolt11Exception as exc:
+            error_message = str(exc)
+            if quote.checking_id:
+                self._record_pre_dispatch_failure(quote.checking_id, error_message)
             return PaymentResponse(
                 result=PaymentResult.FAILED,
-                error_message=str(exc),
+                error_message=error_message,
             )
+
+        checking_id: str = getattr(invoice, "payment_hash", None) or quote.checking_id
+        if checking_id:
+            self._clear_pre_dispatch_failure(checking_id)
 
         if not invoice.amount_msat or invoice.amount_msat <= 0:
             error_message = "0 amount invoices are not allowed"
+            if checking_id:
+                self._record_pre_dispatch_failure(checking_id, error_message)
             return PaymentResponse(
                 result=PaymentResult.FAILED,
                 error_message=error_message,
@@ -231,24 +304,51 @@ class CLNRestWallet(LightningBackend):
             else:
                 error_message = "mint does not support MPP"
                 logger.error(error_message)
+                if checking_id:
+                    self._record_pre_dispatch_failure(checking_id, error_message)
                 return PaymentResponse(
                     result=PaymentResult.FAILED, error_message=error_message
                 )
         r = await self.client.post("/v1/xpay", data=post_data, timeout=None)
 
-        if r.is_error or "message" in r.json():
-            try:
-                data = r.json()
-                error_message = str(data["message"])
-            except Exception:
-                error_message = r.text
+        parsed: object = None
+        json_valid = False
+        try:
+            parsed = r.json()
+            json_valid = True
+        except Exception:
+            pass
+
+        is_error_payload = isinstance(parsed, dict) and "message" in parsed
+        if (
+            r.is_error
+            or not json_valid
+            or not isinstance(parsed, dict)
+            or is_error_payload
+        ):
+            error_data: Optional[Dict] = parsed if isinstance(parsed, dict) else None
+            error_message = (
+                str(error_data["message"])
+                if error_data is not None and "message" in error_data
+                else r.text
+            )
+            code = error_data.get("code") if error_data is not None else None
+            if type(code) is int and code in CLN_PRE_DISPATCH_FAILURE_CODES:
+                if checking_id:
+                    self._record_pre_dispatch_failure(checking_id, error_message)
+                return PaymentResponse(
+                    result=PaymentResult.FAILED, error_message=error_message
+                )
+            if type(code) is int and code in CLN_POST_DISPATCH_FAILURE_CODES:
+                return PaymentResponse(
+                    result=PaymentResult.FAILED, error_message=error_message
+                )
             return PaymentResponse(
-                result=PaymentResult.FAILED, error_message=error_message
+                result=PaymentResult.ERROR, error_message=error_message
             )
 
-        data = r.json()
+        data = parsed
 
-        checking_id = invoice.payment_hash
         preimage = data["payment_preimage"]
         fee_msat = int(data["amount_sent_msat"]) - int(data["amount_msat"])
 
@@ -297,10 +397,18 @@ class CLNRestWallet(LightningBackend):
 
             pays = data["pays"]
             if not pays:
+                pre_dispatch_error = self._pop_pre_dispatch_failure(checking_id)
+                if pre_dispatch_error is not None:
+                    return PaymentStatus(
+                        result=PaymentStatusResult.FAILED,
+                        error_message=pre_dispatch_error,
+                    )
                 return PaymentStatus(
                     result=PaymentStatusResult.NOT_FOUND,
                     error_message="payment not found",
                 )
+
+            self._clear_pre_dispatch_failure(checking_id)
 
             pay = next(
                 (pay for pay in pays if pay["status"] == CLN_PAYMENT_STATUS_PENDING),
