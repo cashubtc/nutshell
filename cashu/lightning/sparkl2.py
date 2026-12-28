@@ -180,6 +180,7 @@ class SparkL2Wallet(LightningBackend):
                     amount_sats=amount_sats,
                     expiry_secs=None,
                     payment_hash=None,
+                    receiver_identity_public_key=None,
                 )
             )
 

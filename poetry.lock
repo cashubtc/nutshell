@@ -240,47 +240,47 @@ coincurve = "*"
 
 [[package]]
 name = "breez-sdk-spark"
-version = "0.21.1"
+version = "0.26.1"
 description = "Python language bindings for the Breez Spark SDK"
 optional = false
 python-versions = "*"
 groups = ["main"]
 files = [
-    {file = "breez_sdk_spark-0.21.1-cp310-cp310-macosx_11_0_universal2.whl", hash = "sha256:0bd366a415830b3fd1c8be64a1c093fbcf2c4dea12aab86e7a0a2e781b369682"},
-    {file = "breez_sdk_spark-0.21.1-cp310-cp310-manylinux_2_31_aarch64.whl", hash = "sha256:8c3a1049e7175768084c03272b08490d293b9fb04f89f63d2be5d5fc75e09c84"},
-    {file = "breez_sdk_spark-0.21.1-cp310-cp310-manylinux_2_31_x86_64.whl", hash = "sha256:f8559ab949b3492854ccf7521fcd9934761a7b298af1a27e06f396d0278ede9d"},
-    {file = "breez_sdk_spark-0.21.1-cp310-cp310-win32.whl", hash = "sha256:3908fe69530f5bb70a8483b4469d65800fa07aa804f77308bbfe91529ddc1ebf"},
-    {file = "breez_sdk_spark-0.21.1-cp310-cp310-win_amd64.whl", hash = "sha256:b2f0dbc01d04bac050ff651eaf28a99189ecc9642c543e6feda54a2c5e73b643"},
-    {file = "breez_sdk_spark-0.21.1-cp311-cp311-macosx_11_0_universal2.whl", hash = "sha256:12598f561f462d4fd0dfff6dabb5b5da6f9c6f0ab62c22d8e919866228724c8d"},
-    {file = "breez_sdk_spark-0.21.1-cp311-cp311-manylinux_2_31_aarch64.whl", hash = "sha256:ead575922ffd3b485194e7ff3afe46d14ce14e2a29fdb3929639a7a382b4eefc"},
-    {file = "breez_sdk_spark-0.21.1-cp311-cp311-manylinux_2_31_x86_64.whl", hash = "sha256:d0434854c779d31a36d20843373270ea4e13b75b297ec0378df12cf816a29789"},
-    {file = "breez_sdk_spark-0.21.1-cp311-cp311-win32.whl", hash = "sha256:e82f33f9a603b6bbf9be4a92c80d9581129accc06de5d59662507ec77fdae6c8"},
-    {file = "breez_sdk_spark-0.21.1-cp311-cp311-win_amd64.whl", hash = "sha256:b032ea411ad9620fd111dec175d2385d9c4a89594ad4bb5b0fa29fb3ecff9c7d"},
-    {file = "breez_sdk_spark-0.21.1-cp312-cp312-macosx_11_0_universal2.whl", hash = "sha256:b77a52b5348008fbfc236d7515282162a6f1640e1e5b5a5ea6ed4f0fa83f1f7b"},
-    {file = "breez_sdk_spark-0.21.1-cp312-cp312-manylinux_2_31_aarch64.whl", hash = "sha256:026a245e06351fbd083e91a7465b7fc388043292333420e8cd42b478f343162b"},
-    {file = "breez_sdk_spark-0.21.1-cp312-cp312-manylinux_2_31_x86_64.whl", hash = "sha256:3ff277e163b5562aaa095e5163137f032a0f2e22988e67bf1879e75f00d78478"},
-    {file = "breez_sdk_spark-0.21.1-cp312-cp312-win32.whl", hash = "sha256:53425f84924f4a66872015eed8b21c59dcfbb02be828d17667e9ce9960db1e7d"},
-    {file = "breez_sdk_spark-0.21.1-cp312-cp312-win_amd64.whl", hash = "sha256:eb86efcd3444df89b41081d79ae289f0dffef040498e305ab350a25ea7bbcd4c"},
-    {file = "breez_sdk_spark-0.21.1-cp313-cp313-macosx_11_0_universal2.whl", hash = "sha256:c8ca128cc0d8ac2099d9dd0392624dd62d0e49d2eb84988230b4dce2c75089b4"},
-    {file = "breez_sdk_spark-0.21.1-cp313-cp313-manylinux_2_31_aarch64.whl", hash = "sha256:34bd7e6fd1c1d23ed4da528c2b329c838c349cfdcd2be4d249fad38686b12d6d"},
-    {file = "breez_sdk_spark-0.21.1-cp313-cp313-manylinux_2_31_x86_64.whl", hash = "sha256:65479eab40d55d1a1310eb152687a58de2e30e02ebf8995a52fbf1dfadaedbf2"},
-    {file = "breez_sdk_spark-0.21.1-cp313-cp313-win32.whl", hash = "sha256:3aa18ea227efb60ebc89ab41f25af3b8826f018c7e6dff024c0520555564e57c"},
-    {file = "breez_sdk_spark-0.21.1-cp313-cp313-win_amd64.whl", hash = "sha256:a11fbae7608e28e8be6c9fef237de6266426f0ff0a508b0e372242c92c3237fa"},
-    {file = "breez_sdk_spark-0.21.1-cp314-cp314-macosx_11_0_universal2.whl", hash = "sha256:29fa2c70187b13ccb835c5c229b7f83d7a10ce0e88aaeb2313ea6569a71d6d5c"},
-    {file = "breez_sdk_spark-0.21.1-cp314-cp314-manylinux_2_31_aarch64.whl", hash = "sha256:d29d367f0382aa1fb370f71046ab477451d543279cf8305fd18b50429a26d08b"},
-    {file = "breez_sdk_spark-0.21.1-cp314-cp314-manylinux_2_31_x86_64.whl", hash = "sha256:c693449f25b1073329bcc009f6dffce10c35e307a516610dcd7e1f200d6ba78d"},
-    {file = "breez_sdk_spark-0.21.1-cp314-cp314-win32.whl", hash = "sha256:44e80570876e6034d37934a098f0d500d82b01a4fd8cf13fb9d0a3d62c007aeb"},
-    {file = "breez_sdk_spark-0.21.1-cp314-cp314-win_amd64.whl", hash = "sha256:937bcd4b6888375c40c7230f16f752a0ac70ffb908a32c59121056fc03cdca50"},
-    {file = "breez_sdk_spark-0.21.1-cp38-cp38-macosx_11_0_universal2.whl", hash = "sha256:647dd061dabdf37381ef4871bd06653e2ecb9bc8ece86250eb7bb214b639eb6e"},
-    {file = "breez_sdk_spark-0.21.1-cp38-cp38-manylinux_2_31_aarch64.whl", hash = "sha256:971fe605f2ae9bd37329bb5af9f45a11aa2108f5d9fc61f024310d203667e710"},
-    {file = "breez_sdk_spark-0.21.1-cp38-cp38-manylinux_2_31_x86_64.whl", hash = "sha256:67e70e9138172be352523e6fd95761888240419f7ef603ec49531d53ee73eab5"},
-    {file = "breez_sdk_spark-0.21.1-cp38-cp38-win32.whl", hash = "sha256:0606910984f8e67d9c98217afa1a3a30f0d4ff78c63bf3a702900189cd0149b2"},
-    {file = "breez_sdk_spark-0.21.1-cp38-cp38-win_amd64.whl", hash = "sha256:f27f4ce584ca34e81caa2c0484bf0353770b99cf20a5e02aac34cdb4e66c400e"},
-    {file = "breez_sdk_spark-0.21.1-cp39-cp39-macosx_11_0_universal2.whl", hash = "sha256:b2c36c8207e29dc6d4eb771cceb07e70e5789fd06e1456f0ba831f78d75ddb36"},
-    {file = "breez_sdk_spark-0.21.1-cp39-cp39-manylinux_2_31_aarch64.whl", hash = "sha256:0a20b627d4c8f37e43b5f80387e6845546dca6ced565787351319d12de8ac8a8"},
-    {file = "breez_sdk_spark-0.21.1-cp39-cp39-manylinux_2_31_x86_64.whl", hash = "sha256:0d07be13cdfbf9b21e92287cbafd6be27f3f80f3cf506a117ea0765e259ffcc0"},
-    {file = "breez_sdk_spark-0.21.1-cp39-cp39-win32.whl", hash = "sha256:38ada9dac030708d5fdf17dce30b4d388128edf2464bd8d59ce64737d904ee33"},
-    {file = "breez_sdk_spark-0.21.1-cp39-cp39-win_amd64.whl", hash = "sha256:cd45d0b9595e98dad234f0672c24feb7d65d4df7999ad4fc1ac4aa211ae66e13"},
+    {file = "breez_sdk_spark-0.26.1-cp310-cp310-macosx_11_0_universal2.whl", hash = "sha256:c4e0d314c93d5ac915ad5929f44a34f37edc98cc0aedcae768426eef2145528e"},
+    {file = "breez_sdk_spark-0.26.1-cp310-cp310-manylinux_2_31_aarch64.whl", hash = "sha256:92f9fe881db7da350ae2b4914031f352a6f1f2e33d52ecc09a35d03098ee6a3f"},
+    {file = "breez_sdk_spark-0.26.1-cp310-cp310-manylinux_2_31_x86_64.whl", hash = "sha256:294712e187da24c7fb87789e7b1eb8e55e8606c37c3406764a3333c94a3f6b87"},
+    {file = "breez_sdk_spark-0.26.1-cp310-cp310-win32.whl", hash = "sha256:bddcfbc7af8ef70dd584fe4cbdf0c6a2c6c44ec041169c8c4ecd0331fc8f6fed"},
+    {file = "breez_sdk_spark-0.26.1-cp310-cp310-win_amd64.whl", hash = "sha256:ac70cc036d3efa43f5848557ca7a63f7307291308993cfe332b9eac7ada17d59"},
+    {file = "breez_sdk_spark-0.26.1-cp311-cp311-macosx_11_0_universal2.whl", hash = "sha256:1c51339bf2503f5f55c1bcce03f24bbc076c1e2cae94a30ff87782ee8f8bccf2"},
+    {file = "breez_sdk_spark-0.26.1-cp311-cp311-manylinux_2_31_aarch64.whl", hash = "sha256:7a8dc5dc487e3aef459814926e3cfe6d0613c38eabb854ca06c326cbbfdfe3af"},
+    {file = "breez_sdk_spark-0.26.1-cp311-cp311-manylinux_2_31_x86_64.whl", hash = "sha256:708e1b378a8ae0c0175a5f634f3cdd52c6d2a11f6e93b1b861a6f062a8c02242"},
+    {file = "breez_sdk_spark-0.26.1-cp311-cp311-win32.whl", hash = "sha256:5c28d31b9b7b69daf8dff80583258c2ad1ed8f351aa78b28c50925afdcc17db7"},
+    {file = "breez_sdk_spark-0.26.1-cp311-cp311-win_amd64.whl", hash = "sha256:e4cd2b345382c8759be5a59ad90d2fdead8cdeff279fe18bb27a2a51fd53c787"},
+    {file = "breez_sdk_spark-0.26.1-cp312-cp312-macosx_11_0_universal2.whl", hash = "sha256:408f7ef546cbfcc111af28a2020a6da5f41566b1b7b086049ba75bcf215e18d5"},
+    {file = "breez_sdk_spark-0.26.1-cp312-cp312-manylinux_2_31_aarch64.whl", hash = "sha256:5ea38d6e06acec69963660dd6444d7924a9f628345c6b431d055800310192909"},
+    {file = "breez_sdk_spark-0.26.1-cp312-cp312-manylinux_2_31_x86_64.whl", hash = "sha256:7159f5fb55457850a420cd4190f36e47d74e1b9a0bbb4170ddfbc0236b13b512"},
+    {file = "breez_sdk_spark-0.26.1-cp312-cp312-win32.whl", hash = "sha256:0c65847acbb42a057654cf32c05fd87d16458fefff8d45b37105faf16b77b338"},
+    {file = "breez_sdk_spark-0.26.1-cp312-cp312-win_amd64.whl", hash = "sha256:1045118091aa006fcd03922e8da138ae2362d796207ac3b332f6a019d9b2846f"},
+    {file = "breez_sdk_spark-0.26.1-cp313-cp313-macosx_11_0_universal2.whl", hash = "sha256:728a29d0081638c34665d52570c59e4a95fd80f16c94b3a8852eaa334c54ef1d"},
+    {file = "breez_sdk_spark-0.26.1-cp313-cp313-manylinux_2_31_aarch64.whl", hash = "sha256:60cb57a66c066d2a26b384b16f1ad00e054c5cda029bde5f31b37fc88b0739e1"},
+    {file = "breez_sdk_spark-0.26.1-cp313-cp313-manylinux_2_31_x86_64.whl", hash = "sha256:18e2dd7a3a3cabd6c009f34894ffca2f6f6d47939f5da6b69dac699b52f1f06b"},
+    {file = "breez_sdk_spark-0.26.1-cp313-cp313-win32.whl", hash = "sha256:c4495b4b8f94bd4cf8252b1a39a37413a9e02ff7459626ffa15560ff35c60b4e"},
+    {file = "breez_sdk_spark-0.26.1-cp313-cp313-win_amd64.whl", hash = "sha256:73214f79edfa902477c4b56d3c3bd3b3dec4736ce5345302bbe4d1ce1b15f351"},
+    {file = "breez_sdk_spark-0.26.1-cp314-cp314-macosx_11_0_universal2.whl", hash = "sha256:037f91081cf6911c397c0718c9adb6edd7d5be1edbfb2486747289339e4063e8"},
+    {file = "breez_sdk_spark-0.26.1-cp314-cp314-manylinux_2_31_aarch64.whl", hash = "sha256:39b6569640a00a75ac290badcff63271aab59ab83202a3661a454b469f3f9009"},
+    {file = "breez_sdk_spark-0.26.1-cp314-cp314-manylinux_2_31_x86_64.whl", hash = "sha256:12f7c7738edd673db314a45591ba21ef3f9344ca402e9003ba6685af9d684698"},
+    {file = "breez_sdk_spark-0.26.1-cp314-cp314-win32.whl", hash = "sha256:ea6cd1a693eaab1918c88ecad68be3dae0c27a693962b7ae6387aeff15774366"},
+    {file = "breez_sdk_spark-0.26.1-cp314-cp314-win_amd64.whl", hash = "sha256:a79a5c836fae5d87e7364559ef2b8bc65172f4139b9ccd536bfd03f7742fc5c4"},
+    {file = "breez_sdk_spark-0.26.1-cp38-cp38-macosx_11_0_universal2.whl", hash = "sha256:638cebe8263fba569c75bf43409f0cd83008bbba9867ae086f223891d740484a"},
+    {file = "breez_sdk_spark-0.26.1-cp38-cp38-manylinux_2_31_aarch64.whl", hash = "sha256:31ed797fcf9b6c205c63b3be6c3cc7fea00c14ad7c2b0a7f31f2907c84ece269"},
+    {file = "breez_sdk_spark-0.26.1-cp38-cp38-manylinux_2_31_x86_64.whl", hash = "sha256:15404cf9eda422a8c01734d8c3a885485ce512d34ce838f67a125c63c0c3569c"},
+    {file = "breez_sdk_spark-0.26.1-cp38-cp38-win32.whl", hash = "sha256:2a65ecf73f3fe404879b3b9c48035b99986e06c486208a451b10b94b16fb5364"},
+    {file = "breez_sdk_spark-0.26.1-cp38-cp38-win_amd64.whl", hash = "sha256:e33eddd7c0d40e4f19636f19db87f01d3438c42819700c4d77de8fffa52c2f65"},
+    {file = "breez_sdk_spark-0.26.1-cp39-cp39-macosx_11_0_universal2.whl", hash = "sha256:2d64824edc7c3d25ad3d77a0f62ee31b4c18f2a3c4d07e278b3d6c4c56d40254"},
+    {file = "breez_sdk_spark-0.26.1-cp39-cp39-manylinux_2_31_aarch64.whl", hash = "sha256:7cdd6dedfd7e58542fb4d0ff3c9a2fc6bede03544fd28dacbd1c2ffc54bcfd6a"},
+    {file = "breez_sdk_spark-0.26.1-cp39-cp39-manylinux_2_31_x86_64.whl", hash = "sha256:0a4bee5f82fc5b430ff5cacd87f70eaf97b4167eaa6b5068da6a0c4aaa2fb1ff"},
+    {file = "breez_sdk_spark-0.26.1-cp39-cp39-win32.whl", hash = "sha256:8143e58c72dd1048f142a347ed86c1fc095b8cea3cefb17579376b7d023cc7eb"},
+    {file = "breez_sdk_spark-0.26.1-cp39-cp39-win_amd64.whl", hash = "sha256:271b57a6bdbd6095a257f1b81ef8285810ed8ba9bb2c496f93c783209714ce08"},
 ]
 
 [[package]]
@@ -3797,4 +3797,4 @@ cffi = ["cffi (>=1.11)"]
 [metadata]
 lock-version = "2.1"
 python-versions = "^3.10"
-content-hash = "87bc598360694e78a856dfb584c8f04a4c96c75f164f67abe30cc3e1b73b7ab7"
+content-hash = "d38132c684578f4ac408b050a49e027e6545ee84e9bfbbc1a523d6313b03ea90"
