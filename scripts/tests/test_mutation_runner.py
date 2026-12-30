@@ -312,3 +312,120 @@ def test_weekly_report_includes_failed_profile_counts(tmp_path):
     assert "unavailable |" not in report
     assert report.count("| 1 | 0 | 0 | 0 | 0 | 0 | 1 | 0 |") == 5
     assert "5 profile report(s)" in report
+
+
+@pytest.mark.skipif(shutil.which("jq") is None, reason="Weekly report requires jq")
+@pytest.mark.parametrize(
+    "results,conclusion,status,unavailable,survivors_message",
+    [
+        (
+            "",
+            "failure",
+            "incomplete",
+            True,
+            "No surviving mutants reported; mutation testing was incomplete.",
+        ),
+        (
+            "\n",
+            "success",
+            "incomplete",
+            True,
+            "No surviving mutants reported; mutation testing was incomplete.",
+        ),
+        (
+            "    example.first: killed\n    example.second: no tests\n",
+            "success",
+            "complete",
+            False,
+            "No surviving mutants.",
+        ),
+        (
+            "    example.first: killed\n    example.second: not checked\n",
+            "failure",
+            "incomplete",
+            False,
+            "No surviving mutants reported; mutation testing was incomplete.",
+        ),
+        (
+            "    example.first: survived\n",
+            "failure",
+            "incomplete",
+            False,
+            "    example.first: survived",
+        ),
+        (
+            "    example.first: killed\n",
+            "success",
+            "partial",
+            False,
+            "No surviving mutants reported; mutation testing was incomplete.",
+        ),
+        (
+            None,
+            "failure",
+            "incomplete",
+            True,
+            "No surviving mutants reported; mutation testing was incomplete.",
+        ),
+    ],
+)
+def test_weekly_report_distinguishes_missing_results(
+    tmp_path, results, conclusion, status, unavailable, survivors_message
+):
+    fixture = {
+        "results": results,
+        "conclusion": conclusion,
+        "status": status,
+    }
+    (tmp_path / "fixture.json").write_text(json.dumps(fixture))
+    gh = tmp_path / "gh"
+    gh.write_text(
+        f"#!{sys.executable}\n"
+        "import datetime, json, os, shutil, sys\n"
+        "from pathlib import Path\n"
+        "args = sys.argv[1:]\n"
+        "fixture = json.loads(Path(__file__).with_name('fixture.json').read_text())\n"
+        "if args[:2] == ['run', 'list']:\n"
+        "    print(json.dumps({'databaseId': 123, 'conclusion': fixture['conclusion'],\n"
+        "        'createdAt': datetime.datetime.now(datetime.timezone.utc).isoformat(),\n"
+        "        'url': 'https://example.invalid/run/123'}))\n"
+        "elif args[:2] == ['run', 'download']:\n"
+        "    if fixture['results'] is None:\n"
+        "        sys.exit(1)\n"
+        "    directory = Path(args[args.index('--dir') + 1])\n"
+        "    profile = args[args.index('--name') + 1].split('-')[1]\n"
+        "    prefix = directory / f'mutation-{profile}'\n"
+        "    Path(f'{prefix}-results.txt').write_text(fixture['results'])\n"
+        "    excluded = ([{'nodeid': 'tests/test_example.py::test_example'}]\n"
+        "                if fixture['status'] == 'partial' else [])\n"
+        "    Path(f'{prefix}-baseline.json').write_text(\n"
+        "        json.dumps({'status': fixture['status'], 'excluded_tests': excluded}))\n"
+        "elif args[:2] == ['issue', 'create']:\n"
+        "    shutil.copyfile(args[args.index('--body-file') + 1], os.environ['BODY_COPY'])\n"
+        "elif args[:2] != ['label', 'create']:\n"
+        "    sys.exit(2)\n"
+    )
+    gh.chmod(0o755)
+    body = tmp_path / "body.md"
+    result = subprocess.run(
+        ["bash", str(SCRIPTS / "mutation_weekly_report.sh")],
+        env={
+            **os.environ,
+            "PATH": str(tmp_path) + os.pathsep + os.environ["PATH"],
+            "REPOSITORY": "example/fixture",
+            "BODY_COPY": str(body),
+        },
+        text=True,
+        capture_output=True,
+        timeout=30,
+    )
+    assert result.returncode == 0, result.stderr
+    report = body.read_text()
+    assert report.count("| unavailable |") == (5 if unavailable else 0)
+    assert survivors_message in report.splitlines()
+    if status == "complete":
+        assert "[!WARNING]" not in report
+    else:
+        assert "5 profile report(s)" in report
+    if survivors_message != "No surviving mutants.":
+        assert "No surviving mutants." not in report.splitlines()
