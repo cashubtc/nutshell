@@ -1450,7 +1450,7 @@ async def history(ctx: Context):
     "pending",
     default=False,
     is_flag=True,
-    help="Show all pending invoices",
+    help="Show only unpaid incoming invoices.",
     type=bool,
 )
 @click.option(
@@ -1474,17 +1474,19 @@ async def invoices(ctx: Context, paid: bool, unpaid: bool, pending: bool, mint: 
 
     melt_state: MeltQuoteState | None = None
     mint_state: MintQuoteState | None = None
-    if unpaid:
+    if unpaid or pending:
         melt_state = MeltQuoteState.unpaid
         mint_state = MintQuoteState.unpaid
     elif paid:
         melt_state = MeltQuoteState.paid
         mint_state = MintQuoteState.paid
 
-    melt_quotes = await get_bolt11_melt_quotes(
-        db=wallet.db,
-        state=melt_state,
-    )
+    melt_quotes = []
+    if not pending:
+        melt_quotes = await get_bolt11_melt_quotes(
+            db=wallet.db,
+            state=melt_state,
+        )
 
     mint_quotes = await get_bolt11_mint_quotes(
         db=wallet.db,

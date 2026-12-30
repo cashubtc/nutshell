@@ -19,6 +19,7 @@ from cashu.wallet.cli.cli import cli
 from cashu.wallet.wallet import Wallet
 from tests.compatibility import xfail_below_minimum
 from tests.helpers import (
+    get_fake_invoice,
     get_real_invoice,
     is_fake,
     is_regtest,
@@ -527,6 +528,40 @@ def test_invoices_with_pending_option_without_minting(cli_prefix):
     assert get_invoice_from_invoices_command(result.output)["State"] == str(
         mint_quote.state
     )
+
+
+@pytest.mark.skipif(not is_fake, reason="only on fakewallet")
+def test_invoices_pending_only_lists_unpaid_incoming(tmp_path, monkeypatch):
+    monkeypatch.setattr(settings, "cashu_dir", str(tmp_path))
+
+    async def prepare():
+        wallet = await Wallet.with_db(settings.mint_url, str(tmp_path / "wallet"))
+        try:
+            await wallet.load_mint()
+            issued = await wallet.request_mint(8)
+            await wallet.mint(8, issued.quote)
+            outgoing = await wallet.melt_quote(get_fake_invoice(4))
+            incoming = await wallet.request_mint(16)
+            return issued.quote, outgoing.quote, incoming.quote
+        finally:
+            await wallet.db.engine.dispose()
+
+    issued, outgoing, incoming = asyncio.run(prepare())
+    prefix = ["--wallet", "wallet", "--host", settings.mint_url, "--tests", "invoices"]
+    runner = CliRunner()
+    for flags, expected in [
+        ([], {issued, outgoing, incoming}),
+        (["--only-unpaid"], {outgoing, incoming}),
+        (["--pending"], {incoming}),
+    ]:
+        result = runner.invoke(cli, [*prefix, *flags])
+        assert result.exit_code == 0, result.output
+        ids = {
+            line.removeprefix("ID: ")
+            for line in result.output.splitlines()
+            if line.startswith("ID: ")
+        }
+        assert ids == expected, flags
 
 
 def test_wallets(cli_prefix):
