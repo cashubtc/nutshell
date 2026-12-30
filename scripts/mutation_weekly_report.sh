@@ -86,6 +86,21 @@ collect_profile() {
         return
     fi
 
+    # Failed runs can upload an empty results file. Report these as unavailable
+    # while retaining any nonempty partial results.
+    if ! grep -q '[^[:space:]]' "$results_file"; then
+        empty_baseline="$report_dir/mutation-$profile-baseline.json"
+        if [[ "$run_conclusion" != "success" ]]; then
+            append_unavailable_profile "$profile" "$run_url"
+            return
+        elif [[ -f "$empty_baseline" ]]; then
+            if [[ "$(jq -r '.status // empty' "$empty_baseline")" == "incomplete" ]]; then
+                append_unavailable_profile "$profile" "$run_url"
+                return
+            fi
+        fi
+    fi
+
     local killed survived no_tests timeout suspicious skipped not_checked excluded=0
     killed=$(count_status "$results_file" killed)
     survived=$(count_status "$results_file" survived)
@@ -147,7 +162,11 @@ append_surviving_mutants() {
     done
 
     if [[ "$found_survivors" == false ]]; then
-        echo "No surviving mutants." >> "$BODY_FILE"
+        if (( incomplete_profiles > 0 )); then
+            echo "No surviving mutants reported; mutation testing was incomplete." >> "$BODY_FILE"
+        else
+            echo "No surviving mutants." >> "$BODY_FILE"
+        fi
     fi
     echo '```' >> "$BODY_FILE"
 }
